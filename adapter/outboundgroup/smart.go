@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -64,8 +65,13 @@ const (
 	floodThreshold = 50
 
 	// How long a connection on a degraded node may wait for an answer to what
-	// it sent before closeStalledConnections treats it as stuck.
+	// it sent before it is treated as stuck.
 	stalledReplyAfter = 10 * time.Second
+	// The share of the best node's weight that the node a sticky group's target
+	// is on has to keep in order to keep the target when its pin is refreshed.
+	// A sticky group gives up a node for one that is clearly better, not for
+	// whichever tops the ranking by a margin the next refresh may reverse.
+	stickyHoldRatio = 0.8
 	// How often the global sweep looks for connections stuck on a member that
 	// new dials already avoid. One task for every group, so the cadence costs
 	// one wake-up rather than one per group.
@@ -108,6 +114,7 @@ type SmartOption struct {
 	SampleRate     float64 `group:"sample-rate,omitempty"`
 	PreferASN      bool    `group:"prefer-asn,omitempty"`
 	Tolerance      uint16  `group:"tolerance,omitempty"`
+	Sticky         bool    `group:"sticky,omitempty"`
 }
 
 type Smart struct {
@@ -136,6 +143,9 @@ type Smart struct {
 	preferASN      bool
 	hostFailLimit  atomic.Int32
 	tolerance      uint16
+	// sticky keeps a target's live connections where they are when the group
+	// moves the target to another node; see adoptUnwrapWinner.
+	sticky bool
 
 	freshNodesGroup singleflight.Group[nodeResult]
 
@@ -160,6 +170,8 @@ type Smart struct {
 
 	probeThrottle smart.ProbeThrottle
 	lossSampler   *tcpstats.LossSampler
+	transfers     smart.TransferWatch
+	decisions     smart.DecisionLog
 
 	exitWatch *smart.ExitWatcher
 }
@@ -241,6 +253,7 @@ func NewSmart(option GroupCommonOption, smartOption SmartOption, emptyFallback C
 		collectData:    smartOption.CollectData,
 		preferASN:      smartOption.PreferASN,
 		tolerance:      smartOption.Tolerance,
+		sticky:         smartOption.Sticky,
 		lossSampler:    tcpstats.NewLossSampler(),
 	}
 
@@ -534,29 +547,45 @@ func (s *Smart) dropUnwrapPins(target string) {
 	s.store.DeleteUnwrapResult(s.Name(), s.configName, smart.NetScopedTarget(target, true))
 }
 
+// adoptUnwrapWinner pins the target to the node its dial just succeeded on.
+//
+// When that settles the target on another node, the target's live connections
+// follow it: they are closed, the client redials, and the pin puts the redial
+// on the winner. That is how a group gets its traffic off a node it has found
+// a better one than, instead of leaving every long-lived connection -- a video
+// stream above all -- on the slow node until it ends by itself.
+//
+// A sticky group does not do this. Its winner steers the dials that come after
+// it and nothing else, so a connection is only ever closed for being stuck. It
+// is the choice for traffic that would rather keep a session than gain speed.
 func (s *Smart) adoptUnwrapWinner(metadata *C.Metadata, p C.Proxy) {
 	key := s.unwrapKey(metadata)
-	existing, _ := s.store.GetUnwrapResult(s.Name(), s.configName, key)
-
-	// A new winner steers the dials that come after it, and nothing else. This
-	// used to also close every connection in the bucket that was not on the
-	// winner, and the bucket is keyed by the matched rule while the node a dial
-	// lands on depends on per-destination blocks. Two destinations in one rule
-	// that each exclude the other's node therefore closed each other's working
-	// connections on every dial, for as long as the client kept reconnecting --
-	// a Telegram DC set split across two nodes looped every few seconds
-	// (liuran001/mihomo#2). A winner change says nothing against the node the
-	// existing connections are on; the degrade path is what handles a node
-	// that has actually stopped carrying traffic.
-	switch {
-	case len(existing) == 0:
-		s.store.StoreUnwrapResult(s.Name(), s.configName, key, []C.Proxy{p})
-	case existing[0] == p.Name():
-		// Unchanged: nothing to record.
-	default:
-		s.store.DeleteUnwrapResult(s.Name(), s.configName, key)
-		s.store.StoreUnwrapResult(s.Name(), s.configName, key, []C.Proxy{p})
+	previous, moved := s.store.AdoptUnwrapResult(s.Name(), s.configName, key, p)
+	if !moved {
+		return
 	}
+	closed := 0
+	if !s.sticky {
+		closed = s.migrateConnections(metadata, p.Name())
+	}
+	// The first pin of a target and a refresh that kept its node moved nothing.
+	if closed > 0 || (previous != "" && previous != p.Name()) {
+		s.decide(smart.Decision{Kind: smart.DecisionMoved, Target: key, From: previous, To: p.Name(), Closed: closed})
+	}
+}
+
+// decide records a change of where a target's traffic goes, for the decisions
+// API and the debug log. These are the group's rare moments, not its dials.
+func (s *Smart) decide(decision smart.Decision) {
+	decision.Time = time.Now()
+	s.decisions.Record(decision)
+	log.Debugln("[Smart] Decision Group: [%s] - Target: [%s] - [%s] from [%s] to [%s], closed [%d] connections %s",
+		s.Name(), decision.Target, decision.Kind, decision.From, decision.To, decision.Closed, decision.Detail)
+}
+
+// Decisions returns the group's recent decisions, newest first.
+func (s *Smart) Decisions() []smart.Decision {
+	return s.decisions.Recent()
 }
 
 func (s *Smart) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
@@ -720,6 +749,7 @@ func (s *Smart) MarshalJSON() ([]byte, error) {
 		"sampleRate":      s.sampleRate,
 		"preferASN":       s.preferASN,
 		"tolerance":       s.tolerance,
+		"sticky":          s.sticky,
 	})
 }
 
@@ -737,6 +767,12 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 	wtFailNodes, _, _, wtBlocked := s.store.GetHostStatus(s.Name(), s.configName, lookupTarget, int(s.hostFailLimit.Load()), extraTargets...)
 	now := time.Now()
 	s.exitWatch.Backfill(s.ctx, wildcardTarget, all)
+	// Nodes ruled out for delivering this site slowly. They are passed over
+	// like a host block, and stay in the last-resort picks below.
+	var slowNodes map[string]bool
+	if !isUDP {
+		slowNodes = s.transfers.SlowNodes(wildcardTarget, now)
+	}
 
 	var proxyByName map[string]C.Proxy
 	if len(names) > 0 {
@@ -761,7 +797,7 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 		if weights != nil && w < smart.AllowedWeight {
 			continue
 		}
-		if excludedForHost(wtFailNodes, wtBlocked, name) {
+		if excludedForHost(wtFailNodes, wtBlocked, name) || slowNodes[name] {
 			if i == 0 {
 				softSkipped = true
 			}
@@ -845,7 +881,7 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 		if checkNodeUsed[adapter.ProxyIdentity(kp.proxy)] {
 			continue
 		}
-		if excludedForHost(wtFailNodes, wtBlocked, name) {
+		if excludedForHost(wtFailNodes, wtBlocked, name) || slowNodes[name] {
 			continue
 		}
 		if blockedNodes[name] {
@@ -996,9 +1032,14 @@ func (s *Smart) selectProxies(metadata *C.Metadata, proxies []C.Proxy) ([]C.Prox
 
 	// asynchronously update expired cache (stale-while-revalidate)
 	refreshUnwrapCache := func(isUDP bool) {
-		names, _ := computeFreshSingleFlight(isUDP)
+		names, weights := computeFreshSingleFlight(isUDP)
 		if len(names) == 0 {
 			return
+		}
+		if s.sticky {
+			if current, _ := s.store.GetUnwrapResult(s.Name(), s.configName, smart.NetScopedTarget(metadata.SmartTarget, isUDP)); len(current) > 0 {
+				names = holdCurrentNode(names, weights, current[0])
+			}
 		}
 		_, proxyByName := s.GetProxiesByName(true)
 		resultProxies := make([]C.Proxy, 0, len(names))
@@ -1195,10 +1236,10 @@ func (s *Smart) getASNCode(metadata *C.Metadata) string {
 // site rather than by the network they happened to resolve to.
 //
 // Upstream also closed the site's open connections that still keyed by a
-// network, to converge the service on one exit at once. That is the sweep this
-// fork removed from adoptUnwrapWinner (liuran001/mihomo#2): a key change steers
-// the dials after it and says nothing against the node a working connection is
-// on, so the existing connections are left to finish on their own.
+// network, to converge the service on one exit at once. This fork does not: a
+// key change steers the dials after it and says nothing against the node a
+// working connection is on, so the existing connections are left to finish on
+// their own.
 func (s *Smart) recordSiteKey(metadata *C.Metadata, site string) {
 	if site == "" {
 		return
@@ -1637,8 +1678,10 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 	locked = false
 
 	if failedBlock || (isDegraded && blockCode != smart.BlockStalled && blockCode != smart.BlockPacketLoss) {
-		s.closeStalledConnections(metadata, proxyName, target)
+		// a UDP verdict is recorded for UDP alone, so it cannot move the node's TCP traffic
+		closed := s.closeDegradedConnections(metadata, proxyName, target, s.sticky || isUDP)
 		s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
+		s.decide(smart.Decision{Kind: smart.DecisionDegraded, Target: s.unwrapKey(metadata), From: proxyName, Closed: closed, Detail: blockCode.String()})
 	}
 
 	if s.collectData {
@@ -2229,8 +2272,9 @@ func (s *Smart) probeAfterClose(metadata *C.Metadata, proxy C.Proxy, eligible bo
 
 		s.probeThrottle.NoteFailure(clone.WildcardTarget, nodeName, time.Now())
 		s.applyNodeAnswer(proxy, clone, clone.WildcardTarget, nodeName, verdict)
-		s.closeStalledConnections(clone, nodeName, clone.SmartTarget)
+		closed := s.closeDegradedConnections(clone, nodeName, clone.SmartTarget, s.sticky || !s.ruleExcluded(clone.SmartTarget, nodeName))
 		s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(clone))
+		s.decide(smart.Decision{Kind: smart.DecisionDegraded, Target: s.unwrapKey(clone), From: nodeName, Closed: closed, Detail: verdict.Reason})
 		log.Debugln("[Smart] Probe Group: [%s] - Node: [%s] - Host: [%s] avoided for [%s]: [%s]", s.Name(), nodeName, clone.Host, verdict.TTL, verdict.Reason)
 	}()
 }
@@ -2650,20 +2694,23 @@ func hostStatusAppliesToEveryScope(isDegraded, failedBlock, checked bool, blockC
 	return checked && blockCode == smart.BlockNone
 }
 
-// closeStalledConnections answers a degrade of proxyName on target by closing
-// the connections it left stuck: those in the bucket on that node that sent
-// something and have heard nothing back for stalledReplyAfter. Through a dead
-// relay they would otherwise hang until the client or a keep-alive gave up, and
-// closing them is what lets the client redial onto another node now.
+// closeDegradedConnections answers a degrade of proxyName on target by closing
+// the group's connections for the target on that node, and only on that node:
+// one degraded connection is no verdict on a neighbour that another node is
+// carrying.
 //
-// Anything else is left alone. This used to close every connection in the
-// bucket on every node, so one degraded connection to one destination killed
-// all the rule's working traffic and the reconnect storm fed the next degrade.
-// A connection that is on another node, idle, or still getting answers is not
-// stuck, whatever happened to its neighbour.
-func (s *Smart) closeStalledConnections(metadata *C.Metadata, proxyName, target string) {
+// With stalledOnly it closes just the ones the node left stuck: those that
+// sent something and have heard nothing back for stalledReplyAfter. Through a
+// dead relay they would otherwise hang until the client or a keep-alive gave
+// up. A connection that is idle or still getting answers is not stuck, and a
+// sticky group leaves it to end by itself.
+//
+// Without it the working ones go too. The group has just ruled the node out
+// for the target, and moving the target's traffic off it now is the point: the
+// clients redial, and what the node was carrying slowly lands on a better one.
+func (s *Smart) closeDegradedConnections(metadata *C.Metadata, proxyName, target string, stalledOnly bool) (closed int) {
 	if proxyName == "" {
-		return
+		return 0
 	}
 	now := time.Now()
 	statistic.DefaultManager.RangeSmartTarget(target, func(id string) bool {
@@ -2674,26 +2721,149 @@ func (s *Smart) closeStalledConnections(metadata *C.Metadata, proxyName, target 
 		if tracker == nil {
 			return true
 		}
-		// Cheapest rejections first: the ASN comparison below can memoise an
-		// ASN lookup into the tracker's metadata, which is wasted on a tracker
-		// that is not a candidate for closing in the first place.
 		chains := tracker.Chains()
 		if !lo.Contains(chains, s.Name()) || !lo.Contains(chains, proxyName) {
 			return true
 		}
-		if !tracker.Info().AwaitingReply(now, stalledReplyAfter) {
+		if stalledOnly && !tracker.Info().AwaitingReply(now, stalledReplyAfter) {
 			return true
 		}
-		closeStalled(tracker)
+		closeByGroup(tracker)
+		closed++
 		return true
 	})
+	return closed
 }
 
-// closeStalled closes a connection this group judged stuck, marked as the
-// group's own doing. checkNodeQuality reads the marker to skip a connection the
-// group killed itself: a connection it closed says nothing about the node that
-// carried it, and without the marker its close was read as the node's own
-// failure and answered with a block, which fed the next degrade.
+// migrateConnections moves the target's live traffic onto winner, the node its
+// dials just settled on, by closing the group's connections for the target that
+// another node carries.
+//
+// Two kinds of connection stay where they are. One on the other network: pins
+// are kept per network, so a TCP winner says nothing about where UDP belongs.
+// And one whose own destination rules the winner out: its redial would not land
+// on the winner either, and closing it is the loop of liuran001/mihomo#2 -- two
+// destinations of one rule, each excluding the other's node, closing each
+// other's working connections on every dial.
+func (s *Smart) migrateConnections(metadata *C.Metadata, winner string) (moved int) {
+	statistic.DefaultManager.RangeSmartTarget(metadata.SmartTarget, func(id string) bool {
+		if id == metadata.UUID {
+			return true
+		}
+		tracker := statistic.DefaultManager.Get(id)
+		if tracker == nil {
+			return true
+		}
+		member, ok := groupMemberIn(tracker.Chains(), s.Name())
+		if !ok || member == winner {
+			return true
+		}
+		other := tracker.Info().Metadata
+		if other == nil || other.NetWork != metadata.NetWork || s.excludedForConnection(winner, other) {
+			return true
+		}
+		closeByGroup(tracker)
+		moved++
+		return true
+	})
+	return moved
+}
+
+// excludedForConnection reports whether a redial of the connection with
+// metadata would stay off member because of that connection's own destination:
+// a host-status verdict, an exit the destination is suspected of refusing, or a
+// ruling that member delivers the destination slowly.
+func (s *Smart) excludedForConnection(member string, metadata *C.Metadata) bool {
+	if metadata.WildcardTarget == "" {
+		return false
+	}
+	isUDP := metadata.NetWork == C.UDP
+	if !isUDP && s.transfers.Slow(metadata.WildcardTarget, member, time.Now()) {
+		return true
+	}
+	lookupTarget, extraTargets := failLookupTargets(metadata, isUDP)
+	failNodes, _, _, hostBlocked := s.store.GetHostStatus(s.Name(), s.configName, lookupTarget, int(s.hostFailLimit.Load()), extraTargets...)
+	return excludedForHost(failNodes, hostBlocked, member) || s.exitWatch.Suspected(metadata.WildcardTarget, member)
+}
+
+// noteFirstMegabyte takes how long member took to deliver the first megabyte
+// of a download from the connection's site, and acts when that rules member
+// out for the site or shows the site itself to be slow; see smart.TransferWatch.
+//
+// It is called on the connection's read path, once per connection, so the
+// common outcome -- nothing changed -- costs one short critical section, and
+// anything that closes connections is left to a goroutine of its own.
+func (s *Smart) noteFirstMegabyte(metadata *C.Metadata, member string, took time.Duration) {
+	if metadata == nil || metadata.WildcardTarget == "" || s.selected != "" {
+		return
+	}
+	// With nowhere else to send the site, a ruling could only break its connections.
+	if len(s.GetProxies(false)) < 2 {
+		return
+	}
+	site, target := metadata.WildcardTarget, metadata.SmartTarget
+	verdict, best := s.transfers.Note(site, member, took, time.Now())
+	if verdict == smart.TransferFine || !s.beginBackgroundWork() {
+		return
+	}
+	go func() {
+		defer s.finishBackgroundWork()
+		detail := fmt.Sprintf("first megabyte took %s, the site's best is %s", took.Round(time.Millisecond), best.Round(time.Millisecond))
+		if verdict == smart.TransferSiteSlow {
+			s.decide(smart.Decision{Kind: smart.DecisionSiteSlow, Target: site, To: member, Detail: detail})
+			return
+		}
+		closed := 0
+		if !s.sticky {
+			closed = s.closeSiteConnections(target, site, member)
+		}
+		s.decide(smart.Decision{Kind: smart.DecisionSlowTransfer, Target: site, From: member, Closed: closed, Detail: detail})
+	}()
+}
+
+// closeSiteConnections closes the group's TCP connections to site that member
+// carries, the one that reported the slow megabyte among them, so that they
+// redial onto a node that is not ruled out for the site.
+func (s *Smart) closeSiteConnections(target, site, member string) (closed int) {
+	statistic.DefaultManager.RangeSmartTarget(target, func(id string) bool {
+		tracker := statistic.DefaultManager.Get(id)
+		if tracker == nil {
+			return true
+		}
+		metadata := tracker.Info().Metadata
+		if metadata == nil || metadata.NetWork == C.UDP || metadata.WildcardTarget != site {
+			return true
+		}
+		if carrier, ok := groupMemberIn(tracker.Chains(), s.Name()); !ok || carrier != member {
+			return true
+		}
+		closeByGroup(tracker)
+		closed++
+		return true
+	})
+	return closed
+}
+
+// holdCurrentNode returns a refreshed ranking with current, the node the target
+// is on, moved to its head when current is still within stickyHoldRatio of the
+// best node's weight. names and weights are shared with other callers and are
+// not modified.
+func holdCurrentNode(names []string, weights []float64, current string) []string {
+	at := slices.Index(names, current)
+	if at <= 0 || at >= len(weights) || weights[0] <= 0 || weights[at] < weights[0]*stickyHoldRatio {
+		return names
+	}
+	held := make([]string, 0, len(names))
+	held = append(held, current)
+	held = append(held, names[:at]...)
+	return append(held, names[at+1:]...)
+}
+
+// closeByGroup closes a connection on this group's own decision, marked as
+// such. checkNodeQuality reads the marker to skip a connection the group killed
+// itself: a connection it closed says nothing about the node that carried it,
+// and without the marker its close was read as the node's own failure and
+// answered with a block, which fed the next degrade.
 //
 // The write reaches the reader that matters without synchronisation:
 // closeCallbackConn.Close runs its callback synchronously in this goroutine, so
@@ -2704,7 +2874,7 @@ func (s *Smart) closeStalledConnections(metadata *C.Metadata, proxyName, target 
 // comparison treats as "not ours". Closing it properly means making Metadata
 // non-copyable, and it is copied by value in three places including TUIC's UoT
 // path.
-func closeStalled(tracker statistic.Tracker) {
+func closeByGroup(tracker statistic.Tracker) {
 	tracker.Info().Metadata.SmartBlock = "degraded"
 	_ = tracker.Close()
 }
@@ -2743,6 +2913,9 @@ func (s *Smart) avoidsMember(member string, metadata *C.Metadata, proxyByName ma
 	}
 	if metadata == nil || metadata.WildcardTarget == "" {
 		return false
+	}
+	if metadata.NetWork != C.UDP && s.transfers.Slow(metadata.WildcardTarget, member, time.Now()) {
+		return true
 	}
 	failNodes, _, _, hostBlocked := s.store.GetHostStatus(s.Name(), s.configName, metadata.WildcardTarget, int(s.hostFailLimit.Load()), metadata.SmartTarget)
 	return excludedForHost(failNodes, hostBlocked, member)

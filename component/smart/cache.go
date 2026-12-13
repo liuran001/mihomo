@@ -47,6 +47,9 @@ var blockedNodesRefreshFlags xsync.Map[string, bool]
 type UnwrapMap struct {
 	Proxies []string `json:"proxies,omitempty"`
 	Ref     string   `json:"ref,omitempty"`
+	// Settled is set once a dial has succeeded on Proxies[0]. A ranking that a
+	// refresh wrote is not settled: nothing has dialed its head yet.
+	Settled bool `json:"-"`
 }
 
 type NodesWithWeights struct {
@@ -196,6 +199,36 @@ func (s *Store) StoreUnwrapResult(group, config string, target string, proxies [
 		}
 		unwrapCache.Set(targetKey, UnwrapMap{Proxies: names})
 	}
+}
+
+// AdoptUnwrapResult pins target to proxy, the node a dial just succeeded on,
+// and reports whether that settled the target somewhere new: the pin was
+// missing, was headed by another node, or was a refreshed ranking whose head no
+// dial had confirmed yet. A pin already settled on proxy is left as it is, its
+// expiry included. previous is the node that headed the pin before, empty when
+// there was no pin.
+func (s *Store) AdoptUnwrapResult(group, config, target string, proxy C.Proxy) (previous string, moved bool) {
+	if target == "" {
+		return "", false
+	}
+
+	targetKey := FormatDBKey(config, group, target)
+	name := proxy.Name()
+	existing, expireTime, found := unwrapCache.GetWithExpire(targetKey)
+	if found && len(existing.Proxies) > 0 {
+		previous = existing.Proxies[0]
+	}
+	if previous != name {
+		unwrapCache.Set(targetKey, UnwrapMap{Proxies: []string{name}, Settled: true})
+		return previous, true
+	}
+	if existing.Settled {
+		return previous, false
+	}
+	// The head held, so the rest of the ranking stays as the dial order behind it.
+	existing.Settled = true
+	unwrapCache.SetWithExpire(targetKey, existing, expireTime)
+	return previous, true
 }
 
 func (s *Store) GetUnwrapResult(group, config, target string) (proxies []string, expired bool) {

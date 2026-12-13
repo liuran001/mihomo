@@ -52,6 +52,11 @@ type Manager struct {
 	uploadWaitMu sync.Mutex
 	uploadWait   chan struct{}
 
+	// megabyteHook is told how long each TCP connection took over its first
+	// megabyte; see megabyteTimer. Nil while nobody listens, which also spares
+	// the read path the timing.
+	megabyteHook stdatomic.Pointer[func(Tracker, time.Duration)]
+
 	// Per-source traffic counters, see source.go.
 	sources     xsync.Map[netip.Addr, *sourceCounter]
 	sourceCount stdatomic.Int32
@@ -80,6 +85,18 @@ func (m *Manager) UploadSignal() <-chan struct{} {
 		m.uploadArmed.Store(true)
 	}
 	return m.uploadWait
+}
+
+// SetFirstMegabyteHook has hook called once for every TCP connection that
+// downloads a megabyte without pausing, with the time that megabyte took. The
+// call is made on the connection's read path: hook must return at once and
+// must not close the connection it is given. A nil hook stops the calls.
+func (m *Manager) SetFirstMegabyteHook(hook func(Tracker, time.Duration)) {
+	if hook == nil {
+		m.megabyteHook.Store(nil)
+		return
+	}
+	m.megabyteHook.Store(&hook)
 }
 
 func (m *Manager) noteUpload(stamp *atomic.Int64, n int64) {

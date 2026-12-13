@@ -357,7 +357,7 @@ func (r *smartGlobalTaskRun) closeStalledConnections() (pending bool) {
 					views[s] = view
 				}
 				if s.avoidsMember(chains[hop-1], info.Metadata, view.proxyByName, view.blockedNodes) {
-					closeStalled(tracker)
+					closeByGroup(tracker)
 					return true
 				}
 			}
@@ -412,6 +412,24 @@ func runStalledSweep(ctx context.Context, interval, jitter time.Duration, backgr
 	}
 }
 
+// noteFirstMegabyte passes a connection's first-megabyte time to each smart
+// group that carried it. It runs on that connection's read path, once per
+// connection: nothing here waits, and nothing is scheduled to find these.
+func (r *smartGlobalTaskRun) noteFirstMegabyte(tracker statistic.Tracker, took time.Duration) {
+	chains := tracker.Chains()
+	if len(chains) < 2 {
+		return
+	}
+	metadata := tracker.Info().Metadata
+	r.groupsMu.Lock()
+	defer r.groupsMu.Unlock()
+	for group := range r.groups {
+		if member, ok := groupMemberIn(chains, group.Name()); ok {
+			group.noteFirstMegabyte(metadata, member, took)
+		}
+	}
+}
+
 // admitGroupsByName indexes the registered groups that are not closing by
 // name, each admitted as background work; the caller finishes every one.
 func (r *smartGlobalTaskRun) admitGroupsByName() map[string][]*Smart {
@@ -445,9 +463,11 @@ func (r *smartGlobalTaskRun) start() {
 			return tunnel.Status() == tunnel.Running && r.closeStalledConnections()
 		})
 	}()
+	statistic.DefaultManager.SetFirstMegabyteHook(r.noteFirstMegabyte)
 }
 
 func (r *smartGlobalTaskRun) stop() {
+	statistic.DefaultManager.SetFirstMegabyteHook(nil)
 	r.cancel()
 	r.wg.Wait()
 	r.store.FlushQueue(true)

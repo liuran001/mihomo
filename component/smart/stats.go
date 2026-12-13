@@ -2146,6 +2146,29 @@ const (
 	BlockStalled BlockCode = 7
 )
 
+// String names the code for logs and the decisions API.
+func (c BlockCode) String() string {
+	switch c {
+	case BlockNone:
+		return "none"
+	case BlockManual:
+		return "manual"
+	case BlockAbnormalStatus:
+		return "abnormal-status"
+	case BlockDialFailure:
+		return "dial-failure"
+	case BlockNoResponse:
+		return "no-response"
+	case BlockLowWeight:
+		return "low-weight"
+	case BlockPacketLoss:
+		return "packet-loss"
+	case BlockStalled:
+		return "stalled"
+	}
+	return fmt.Sprintf("code-%d", int(c))
+}
+
 // Recoverable reports whether a probe may return this node to service. Only
 // BlockManual is excluded: it is the user's decision, not the network's, and
 // nothing should undo it behind their back.

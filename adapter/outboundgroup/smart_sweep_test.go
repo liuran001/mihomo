@@ -2,6 +2,7 @@ package outboundgroup
 
 import (
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -11,8 +12,8 @@ import (
 	"github.com/metacubex/mihomo/tunnel/statistic"
 )
 
-// sweepTracker is the smallest thing statistic.Manager will index and
-// closeStalledConnections will act on.
+// sweepTracker is the smallest thing statistic.Manager will index and the
+// group's sweeps will act on.
 type sweepTracker struct {
 	id     string
 	info   *statistic.TrackerInfo
@@ -74,11 +75,12 @@ func joinSweepTrackers(t *testing.T, trackers ...*sweepTracker) {
 	}
 }
 
-// A degrade closes what its node left stuck, and nothing that is still working:
-// not a connection on another node, not one that is idle, not one whose last
-// send was answered, and not one whose send is still within the wait. It used to
-// close the whole bucket on every node, so one degraded connection killed all
-// the rule's working traffic and the reconnect storm fed the next degrade.
+// In a sticky group a degrade closes what its node left stuck, and nothing that
+// is still working: not a connection on another node, not one that is idle, not
+// one whose last send was answered, and not one whose send is still within the
+// wait. It used to close the whole bucket on every node, so one degraded
+// connection killed all the rule's working traffic and the reconnect storm fed
+// the next degrade.
 func TestDegradeClosesOnlyTheStuckConnectionsOnTheDegradedNode(t *testing.T) {
 	const target = "RuleSet [Proxy]"
 	const group = "smart-group"
@@ -93,7 +95,7 @@ func TestDegradeClosesOnlyTheStuckConnectionsOnTheDegradedNode(t *testing.T) {
 	joinSweepTrackers(t, stuck, answered, waiting, idle, otherNode)
 
 	dialer := &C.Metadata{UUID: "dialer", SmartTarget: target}
-	s.closeStalledConnections(dialer, "node-a", target)
+	s.closeDegradedConnections(dialer, "node-a", target, true)
 
 	if !stuck.closed {
 		t.Fatal("a connection stuck on the degraded node was left open")
@@ -239,7 +241,7 @@ func TestDegradeIgnoresConnectionsOutsideTheGroup(t *testing.T) {
 	joinSweepTrackers(t, foreign)
 
 	dialer := &C.Metadata{UUID: "dialer", SmartTarget: target}
-	s.closeStalledConnections(dialer, "node-a", target)
+	s.closeDegradedConnections(dialer, "node-a", target, false)
 
 	if foreign.closed {
 		t.Fatal("the degrade closed a connection that is not in this group's chain")
@@ -455,8 +457,9 @@ func TestTheSafetyValveOnlyReportsClosesOnBlockedNodes(t *testing.T) {
 // bucket's winner between the two, and adopting a winner used to close every
 // connection in the bucket not on it: each DC's dial killed the other DC's
 // working connections, the client redialled, and the pair looped every few
-// seconds. A new winner steers later dials and must leave live traffic alone.
-func TestAdoptingAWinnerLeavesExistingConnectionsAlone(t *testing.T) {
+// seconds. In a sticky group a new winner steers later dials and leaves live
+// traffic alone, whatever the destinations exclude.
+func TestAStickyGroupLeavesExistingConnectionsAloneWhenTheWinnerMoves(t *testing.T) {
 	const (
 		target = "RuleSet [TelegramIP]"
 		group  = "adopt-group"
@@ -468,6 +471,7 @@ func TestAdoptingAWinnerLeavesExistingConnectionsAlone(t *testing.T) {
 	s := sweepGroup(group)
 	s.configName = config
 	s.store = &smart.Store{}
+	s.sticky = true
 	now := time.Now()
 
 	nodeA, nodeB := &proxyNamed{name: "node-a"}, &proxyNamed{name: "node-b"}
@@ -492,6 +496,210 @@ func TestAdoptingAWinnerLeavesExistingConnectionsAlone(t *testing.T) {
 	// The winner still moves: the next dial for the rule is steered to it.
 	if names, _ := s.store.GetUnwrapResult(group, config, target); len(names) == 0 || names[0] != "node-b" {
 		t.Fatalf("the bucket's winner is %v, want the most recent winner node-b", names)
+	}
+}
+
+// migrateGroup is a group that is not sticky, with the store a migration reads
+// host verdicts from.
+func migrateGroup(t *testing.T, group string) *Smart {
+	t.Helper()
+	smart.InitCache()
+	smart.InitQueue()
+
+	s := sweepGroup(group)
+	s.configName = "config"
+	s.store = &smart.Store{}
+	s.maxFailedTimes = 1
+	s.hostFailLimit.Store(1_000)
+	return s
+}
+
+func (s *Smart) excludeForHost(host, node string) {
+	s.store.UpdateHostStatus(s.Name(), s.configName, host, &C.Metadata{WildcardTarget: host},
+		node, 1, 1_000, true, true, smart.BlockNoResponse, 0)
+}
+
+// The default group follows its winner: when a target's dials settle on another
+// node, the connections the old node still carries are closed so the client
+// redials onto the new one. Without that a video stream stays on a node the
+// group already knows a better one than until the stream ends by itself. What
+// is not the target's traffic on this network through this group stays put, and
+// a dial that lands where the target already is closes nothing.
+func TestANewWinnerMovesTheTargetsConnectionsOntoIt(t *testing.T) {
+	const (
+		target = "RuleSet [Netflix]"
+		group  = "migrate-group"
+	)
+	s := migrateGroup(t, group)
+	now := time.Now()
+
+	nodeA, nodeB := &proxyNamed{name: "node-a"}, &proxyNamed{name: "node-b"}
+	dial := &C.Metadata{UUID: "dial", SmartTarget: target, WildcardTarget: "netflix.com"}
+	s.adoptUnwrapWinner(dial, nodeA)
+
+	streaming := newSweepTracker("streaming-on-a", target, "node-a", group).traffic(now, time.Second, time.Second/2)
+	idle := newSweepTracker("idle-on-a", target, "node-a", group)
+	onWinner := newSweepTracker("on-b", target, "node-b", group)
+	udp := newSweepTracker("udp-on-a", target, "node-a", group)
+	udp.info.Metadata.NetWork = C.UDP
+	foreign := newSweepTracker("other-group-on-a", target, "node-a", "another-group")
+	joinSweepTrackers(t, streaming, idle, onWinner, udp, foreign)
+
+	s.adoptUnwrapWinner(dial, nodeA)
+	for _, tracker := range []*sweepTracker{streaming, idle, onWinner, udp, foreign} {
+		if tracker.closed {
+			t.Fatalf("a dial onto the node the target is already settled on closed %q", tracker.id)
+		}
+	}
+
+	s.adoptUnwrapWinner(dial, nodeB)
+	for _, tracker := range []*sweepTracker{streaming, idle} {
+		if !tracker.closed {
+			t.Errorf("%q was left on the node the target moved off", tracker.id)
+		} else if tracker.block() != "degraded" {
+			t.Errorf("%q was closed unmarked, so its close is read as the node's fault", tracker.id)
+		}
+	}
+	for _, tracker := range []*sweepTracker{onWinner, udp, foreign} {
+		if tracker.closed {
+			t.Errorf("the move closed %q", tracker.id)
+		}
+	}
+}
+
+// A refresh rewrites the pin from the ranking without dialing anything, so the
+// node at its head is only a candidate. The first dial that succeeds on it is
+// what moves the target -- also when the ranking holds that one node, which a
+// plain comparison of the pin's head with the dialed node cannot tell from a
+// pin that never changed. The rest of a confirmed ranking stays behind its head
+// as the order to dial in.
+func TestARefreshedPinMovesConnectionsOnceADialConfirmsIt(t *testing.T) {
+	const (
+		target = "RuleSet [Netflix]"
+		group  = "refresh-group"
+	)
+	s := migrateGroup(t, group)
+
+	nodeA, nodeB, nodeC := &proxyNamed{name: "node-a"}, &proxyNamed{name: "node-b"}, &proxyNamed{name: "node-c"}
+	dial := &C.Metadata{UUID: "dial", SmartTarget: target, WildcardTarget: "netflix.com"}
+	refresh := func(ranking ...C.Proxy) {
+		s.store.DeleteUnwrapResult(group, s.configName, target)
+		s.store.StoreUnwrapResult(group, s.configName, target, ranking)
+	}
+
+	s.adoptUnwrapWinner(dial, nodeA)
+	onA := newSweepTracker("on-a", target, "node-a", group)
+	joinSweepTrackers(t, onA)
+
+	refresh(nodeB)
+	if onA.closed {
+		t.Fatal("a refreshed ranking closed a connection before any dial succeeded on its head")
+	}
+	s.adoptUnwrapWinner(dial, nodeB)
+	if !onA.closed {
+		t.Fatal("a dial confirmed the refreshed pin and the connection on the old node was left there")
+	}
+
+	refresh(nodeC, nodeB)
+	s.adoptUnwrapWinner(dial, nodeC)
+	if names, _ := s.store.GetUnwrapResult(group, s.configName, target); !slices.Equal(names, []string{"node-c", "node-b"}) {
+		t.Fatalf("the confirmed pin is %v, want the refreshed ranking [node-c node-b] kept as the dial order", names)
+	}
+}
+
+// liuran001/mihomo#2 again, for the group that does move connections. Two DCs
+// of one rule each exclude the other's node, so their dials keep trading the
+// bucket's winner. A connection is only moved when its own redial would land on
+// the winner: each DC's connections stay through every round, while a
+// connection of the same rule that the winner can serve does move.
+func TestAMoveLeavesConnectionsTheWinnerCannotServe(t *testing.T) {
+	const (
+		target = "RuleSet [TelegramIP]"
+		group  = "migrate-excluded-group"
+		dcOne  = "149.154.167.41"
+		dcTwo  = "91.108.56.194"
+	)
+	s := migrateGroup(t, group)
+	s.excludeForHost(dcOne, "node-b")
+	s.excludeForHost(dcTwo, "node-a")
+
+	nodeA, nodeB := &proxyNamed{name: "node-a"}, &proxyNamed{name: "node-b"}
+	toDCOne := &C.Metadata{UUID: "dial-dc-1", SmartTarget: target, WildcardTarget: dcOne}
+	toDCTwo := &C.Metadata{UUID: "dial-dc-2", SmartTarget: target, WildcardTarget: dcTwo}
+
+	onA := newSweepTracker("dc-1-on-a", target, "node-a", group).to(dcOne)
+	onB := newSweepTracker("dc-2-on-b", target, "node-b", group).to(dcTwo)
+	free := newSweepTracker("dc-3-on-a", target, "node-a", group).to("149.154.175.50")
+	joinSweepTrackers(t, onA, onB, free)
+
+	for round := range 4 {
+		s.adoptUnwrapWinner(toDCOne, nodeA)
+		s.adoptUnwrapWinner(toDCTwo, nodeB)
+		if onA.closed || onB.closed {
+			t.Fatalf("round %d: a move closed a connection the winner is excluded for (dc-1 closed=%v, dc-2 closed=%v)",
+				round, onA.closed, onB.closed)
+		}
+	}
+	if !free.closed {
+		t.Fatal("a connection the winner can serve was left on the old node")
+	}
+}
+
+// Outside a sticky group a degrade takes the target's traffic off the degraded
+// node, working connections included: the node was just ruled out for the
+// target, and a slow connection left on it never gets to a better node. Other
+// nodes' connections are not the degraded node's and stay.
+func TestDegradeMovesEveryConnectionOffTheDegradedNode(t *testing.T) {
+	const target = "RuleSet [Netflix]"
+	const group = "degrade-move-group"
+	s := sweepGroup(group)
+	now := time.Now()
+
+	answered := newSweepTracker("answered", target, "node-a", group).traffic(now, 2*stalledReplyAfter, stalledReplyAfter)
+	idle := newSweepTracker("idle", target, "node-a", group)
+	otherNode := newSweepTracker("other-node", target, "node-b", group).stuck(now)
+	joinSweepTrackers(t, answered, idle, otherNode)
+
+	dialer := &C.Metadata{UUID: "dialer", SmartTarget: target}
+	s.closeDegradedConnections(dialer, "node-a", target, false)
+
+	for _, tracker := range []*sweepTracker{answered, idle} {
+		if !tracker.closed {
+			t.Errorf("%q was left on the degraded node", tracker.id)
+		} else if tracker.block() != "degraded" {
+			t.Errorf("%q was closed unmarked, so its close is read as the node's fault", tracker.id)
+		}
+	}
+	if otherNode.closed {
+		t.Fatal("the degrade closed a connection on another node")
+	}
+}
+
+// A sticky group's refresh keeps the node the target is on at the head of the
+// ranking while it is close to the best, and gives it up once another node is
+// clearly better. The ranking it was given is shared and must come back intact.
+func TestHoldCurrentNode(t *testing.T) {
+	names := []string{"best", "second", "third"}
+	for _, testCase := range []struct {
+		name    string
+		weights []float64
+		current string
+		want    []string
+	}{
+		{"close to the best", []float64{1.0, 0.95, 0.85}, "third", []string{"third", "best", "second"}},
+		{"clearly worse", []float64{1.0, 0.95, 0.7}, "third", names},
+		{"already the best", []float64{1.0, 0.95, 0.85}, "best", names},
+		{"no longer ranked", []float64{1.0, 0.95, 0.85}, "gone", names},
+		{"ranked without a weight", []float64{1.0, 0.95}, "third", names},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			if got := holdCurrentNode(names, testCase.weights, testCase.current); !slices.Equal(got, testCase.want) {
+				t.Fatalf("got %v, want %v", got, testCase.want)
+			}
+			if !slices.Equal(names, []string{"best", "second", "third"}) {
+				t.Fatalf("the shared ranking was reordered to %v", names)
+			}
+		})
 	}
 }
 

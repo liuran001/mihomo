@@ -102,6 +102,46 @@ func (t *TrackerInfo) stampInitialTraffic(uploadTotal, downloadTotal int64) {
 // count as a stall rather than an idle keep-alive.
 const stallWindow = 8 * time.Second
 
+const (
+	megabyteSize = 1 << 20
+	// A pause this long ends a run of downloading. What comes after it is
+	// another response, and the wait in between says nothing about the path.
+	megabyteRunGap = time.Second
+)
+
+// megabyteTimer times the first megabyte a connection downloads in one run,
+// that is without a pause of megabyteRunGap. Counting from the first byte of
+// the run leaves out the wait for the response to begin, which latency already
+// measures, and restarting after a pause keeps a connection that carries many
+// small answers from adding its idle time up to a megabyte that looks slow.
+type megabyteTimer struct {
+	done  atomic.Bool
+	mu    sync.Mutex
+	start int64
+	last  int64
+	bytes int64
+}
+
+// note counts n bytes downloaded at now, in Unix nanoseconds, and returns how
+// long the megabyte took the one time a run completes it.
+func (t *megabyteTimer) note(n, now int64) (time.Duration, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.done.Load() {
+		return 0, false
+	}
+	if t.bytes == 0 || now-t.last >= int64(megabyteRunGap) {
+		t.start, t.bytes = now, 0
+	}
+	t.last = now
+	t.bytes += n
+	if t.bytes < megabyteSize {
+		return 0, false
+	}
+	t.done.Store(true)
+	return max(time.Duration(now-t.start), time.Millisecond), true
+}
+
 type tcpTracker struct {
 	C.Conn `json:"-"`
 	*TrackerInfo
@@ -115,6 +155,24 @@ type tcpTracker struct {
 
 	uploadBucketWindow   *bucketWindow
 	downloadBucketWindow *bucketWindow
+	megabyte             megabyteTimer
+}
+
+// noteMegabyte feeds the download to the first-megabyte timer while somebody
+// listens for its result and the connection has not produced it yet. It runs
+// after noteTraffic has stamped LastDownload and takes its time from there, so
+// the read path does not read the clock again.
+func (tt *tcpTracker) noteMegabyte(download int64) {
+	if download <= 0 || tt.megabyte.done.Load() {
+		return
+	}
+	hook := tt.manager.megabyteHook.Load()
+	if hook == nil {
+		return
+	}
+	if took, ok := tt.megabyte.note(download, tt.LastDownload.Load()); ok {
+		(*hook)(tt, took)
+	}
 }
 
 func (tt *tcpTracker) ID() string {
@@ -135,6 +193,7 @@ func (tt *tcpTracker) Read(b []byte) (int, error) {
 	tt.DownloadTotal.Add(download)
 	noteTraffic(&tt.LastDownload, download)
 	tt.TrackerInfo.MaxDownloadRate.Store(tt.downloadBucketWindow.updateMaxRate(download))
+	tt.noteMegabyte(download)
 	return n, err
 }
 
@@ -148,6 +207,7 @@ func (tt *tcpTracker) ReadBuffer(buffer *buf.Buffer) (err error) {
 	tt.DownloadTotal.Add(download)
 	noteTraffic(&tt.LastDownload, download)
 	tt.TrackerInfo.MaxDownloadRate.Store(tt.downloadBucketWindow.updateMaxRate(download))
+	tt.noteMegabyte(download)
 	return
 }
 
@@ -160,6 +220,7 @@ func (tt *tcpTracker) UnwrapReader() (io.Reader, []N.CountFunc) {
 		tt.DownloadTotal.Add(download)
 		noteTraffic(&tt.LastDownload, download)
 		tt.TrackerInfo.MaxDownloadRate.Store(tt.downloadBucketWindow.updateMaxRate(download))
+		tt.noteMegabyte(download)
 	}}
 }
 
@@ -278,6 +339,12 @@ func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.R
 	}
 
 	t.stampInitialTraffic(uploadTotal, downloadTotal)
+	// Only a smart group asks how fast the megabyte arrived, and only a smart
+	// group names the site a dial is for. Without one the timer starts out
+	// finished, which leaves the read path a single load.
+	if metadata.WildcardTarget == "" {
+		t.megabyte.done.Store(true)
+	}
 
 	if pushToManager {
 		// Only trackers that feed the manager totals count per source;
