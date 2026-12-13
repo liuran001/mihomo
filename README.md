@@ -376,6 +376,7 @@ CGO_ENABLED=0 GOARCH=amd64 \
 
 - Claude Opus 5.5
 - Claude Fable 5.1
+- Claude Fable 5.2
 - Claude Opus 5
 - GPT 6 Astra
 - GPT 6.1 Sol
