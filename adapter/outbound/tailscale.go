@@ -291,7 +291,13 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 					}
 					pc, err = lc.ListenPacket(ctx, network, address)
 				} else {
-					pc, err = outbound.dialer.ListenPacket(ctx, network, address, netip.AddrPort{})
+					// The dialer picks the bind family from rAddrPort, so pass an
+					// unspecified address of the requested family, not a zero value.
+					rAddrPort := netip.AddrPortFrom(netip.IPv4Unspecified(), 0)
+					if strings.HasSuffix(network, "6") {
+						rAddrPort = netip.AddrPortFrom(netip.IPv6Unspecified(), 0)
+					}
+					pc, err = outbound.dialer.ListenPacket(ctx, network, address, rAddrPort)
 				}
 				log.Debugln("[Tailscale](%s) SystemPacketListener: finish listen %s %s, err: %v", option.Name, network, address, err)
 				return pc, err
