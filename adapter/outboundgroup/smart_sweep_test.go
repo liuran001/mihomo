@@ -318,6 +318,7 @@ func TestHostStatusScopePropagationCoversClearsAsWellAsBlocks(t *testing.T) {
 		{name: "a clean close clears both scopes", checked: true, blockCode: smart.BlockNone, want: true},
 		{name: "an unchecked close changes nothing", want: false},
 		{name: "a checked non-blocking verdict is not a clear", checked: true, blockCode: smart.BlockAbnormalStatus, want: false},
+		{name: "a site's answer to a probe stays with the site", isDegraded: true, checked: true, blockCode: smart.BlockAbnormalStatus, want: false},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			got := hostStatusAppliesToEveryScope(testCase.isDegraded, testCase.failedBlock, testCase.checked, testCase.blockCode)
@@ -485,8 +486,8 @@ func TestAStickyGroupLeavesExistingConnectionsAloneWhenTheWinnerMoves(t *testing
 	joinSweepTrackers(t, onA, onB)
 
 	for round := range 4 {
-		s.adoptUnwrapWinner(toDCOne, nodeA)
-		s.adoptUnwrapWinner(toDCTwo, nodeB)
+		s.adoptUnwrapWinner(toDCOne, nodeA, s.store.UnwrapEpoch())
+		s.adoptUnwrapWinner(toDCTwo, nodeB, s.store.UnwrapEpoch())
 		if onA.closed || onB.closed {
 			t.Fatalf("round %d: adopting a winner closed a live connection (dc-1 closed=%v, dc-2 closed=%v)",
 				round, onA.closed, onB.closed)
@@ -535,7 +536,7 @@ func TestANewWinnerMovesTheTargetsConnectionsOntoIt(t *testing.T) {
 
 	nodeA, nodeB := &proxyNamed{name: "node-a"}, &proxyNamed{name: "node-b"}
 	dial := &C.Metadata{UUID: "dial", SmartTarget: target, WildcardTarget: "netflix.com"}
-	s.adoptUnwrapWinner(dial, nodeA)
+	s.adoptUnwrapWinner(dial, nodeA, s.store.UnwrapEpoch())
 
 	streaming := newSweepTracker("streaming-on-a", target, "node-a", group).traffic(now, time.Second, time.Second/2)
 	idle := newSweepTracker("idle-on-a", target, "node-a", group)
@@ -545,14 +546,14 @@ func TestANewWinnerMovesTheTargetsConnectionsOntoIt(t *testing.T) {
 	foreign := newSweepTracker("other-group-on-a", target, "node-a", "another-group")
 	joinSweepTrackers(t, streaming, idle, onWinner, udp, foreign)
 
-	s.adoptUnwrapWinner(dial, nodeA)
+	s.adoptUnwrapWinner(dial, nodeA, s.store.UnwrapEpoch())
 	for _, tracker := range []*sweepTracker{streaming, idle, onWinner, udp, foreign} {
 		if tracker.closed {
 			t.Fatalf("a dial onto the node the target is already settled on closed %q", tracker.id)
 		}
 	}
 
-	s.adoptUnwrapWinner(dial, nodeB)
+	s.adoptUnwrapWinner(dial, nodeB, s.store.UnwrapEpoch())
 	for _, tracker := range []*sweepTracker{streaming, idle} {
 		if !tracker.closed {
 			t.Errorf("%q was left on the node the target moved off", tracker.id)
@@ -587,7 +588,7 @@ func TestARefreshedPinMovesConnectionsOnceADialConfirmsIt(t *testing.T) {
 		s.store.StoreUnwrapResult(group, s.configName, target, ranking)
 	}
 
-	s.adoptUnwrapWinner(dial, nodeA)
+	s.adoptUnwrapWinner(dial, nodeA, s.store.UnwrapEpoch())
 	onA := newSweepTracker("on-a", target, "node-a", group)
 	joinSweepTrackers(t, onA)
 
@@ -595,13 +596,13 @@ func TestARefreshedPinMovesConnectionsOnceADialConfirmsIt(t *testing.T) {
 	if onA.closed {
 		t.Fatal("a refreshed ranking closed a connection before any dial succeeded on its head")
 	}
-	s.adoptUnwrapWinner(dial, nodeB)
+	s.adoptUnwrapWinner(dial, nodeB, s.store.UnwrapEpoch())
 	if !onA.closed {
 		t.Fatal("a dial confirmed the refreshed pin and the connection on the old node was left there")
 	}
 
 	refresh(nodeC, nodeB)
-	s.adoptUnwrapWinner(dial, nodeC)
+	s.adoptUnwrapWinner(dial, nodeC, s.store.UnwrapEpoch())
 	if names, _ := s.store.GetUnwrapResult(group, s.configName, target); !slices.Equal(names, []string{"node-c", "node-b"}) {
 		t.Fatalf("the confirmed pin is %v, want the refreshed ranking [node-c node-b] kept as the dial order", names)
 	}
@@ -633,8 +634,8 @@ func TestAMoveLeavesConnectionsTheWinnerCannotServe(t *testing.T) {
 	joinSweepTrackers(t, onA, onB, free)
 
 	for round := range 4 {
-		s.adoptUnwrapWinner(toDCOne, nodeA)
-		s.adoptUnwrapWinner(toDCTwo, nodeB)
+		s.adoptUnwrapWinner(toDCOne, nodeA, s.store.UnwrapEpoch())
+		s.adoptUnwrapWinner(toDCTwo, nodeB, s.store.UnwrapEpoch())
 		if onA.closed || onB.closed {
 			t.Fatalf("round %d: a move closed a connection the winner is excluded for (dc-1 closed=%v, dc-2 closed=%v)",
 				round, onA.closed, onB.closed)
@@ -700,6 +701,101 @@ func TestHoldCurrentNode(t *testing.T) {
 				t.Fatalf("the shared ranking was reordered to %v", names)
 			}
 		})
+	}
+}
+
+// liuran001/mihomo#5. A browser opens a page with many connections at once, so
+// when a target moves there are dials already on their way to the node it left.
+// Each of them used to take the pin back as it landed and close what had
+// followed the move, those redials landed and took it again, and two healthy
+// nodes traded the target, and killed each other's connections, twenty times in
+// three seconds. A dial that picked its node before the move is not a winner.
+func TestADialThatLandsAfterTheMoveDoesNotTakeTheTargetBack(t *testing.T) {
+	const (
+		target = "RuleSet [Proxy]"
+		group  = "late-dial-group"
+	)
+	s := migrateGroup(t, group)
+
+	nodeA, nodeB := &proxyNamed{name: "node-a"}, &proxyNamed{name: "node-b"}
+	dial := &C.Metadata{UUID: "dial", SmartTarget: target, WildcardTarget: "example.com"}
+	s.adoptUnwrapWinner(dial, nodeA, s.store.UnwrapEpoch())
+
+	// Picked node-a while the target was still on it, and has not landed yet.
+	inFlight := s.store.UnwrapEpoch()
+	s.adoptUnwrapWinner(dial, nodeB, s.store.UnwrapEpoch())
+
+	followed := newSweepTracker("followed-to-b", target, "node-b", group)
+	joinSweepTrackers(t, followed)
+	late := &C.Metadata{UUID: "late", SmartTarget: target, WildcardTarget: "example.com"}
+	s.adoptUnwrapWinner(late, nodeA, inFlight)
+
+	if followed.closed {
+		t.Fatal("a dial that landed late closed a connection that had followed the move")
+	}
+	if names, _ := s.store.GetUnwrapResult(group, s.configName, target); !slices.Equal(names, []string{"node-b"}) {
+		t.Fatalf("the target is pinned to %v, want it left on node-b", names)
+	}
+	if moves := len(s.Decisions()); moves != 1 {
+		t.Fatalf("recorded %d moves, want the one onto node-b", moves)
+	}
+
+	// A dial that picks node-a now is a decision made after the move.
+	s.adoptUnwrapWinner(late, nodeA, s.store.UnwrapEpoch())
+	if !followed.closed {
+		t.Fatal("a dial that picked another node after the move did not move the target")
+	}
+}
+
+// The same for a pin a refresh rewrote: the dials still on their way to the old
+// node must not settle the target back on it before the new head is tried.
+func TestADialThatLandsAfterARefreshDoesNotOverruleIt(t *testing.T) {
+	const (
+		target = "RuleSet [Proxy]"
+		group  = "late-refresh-group"
+	)
+	s := migrateGroup(t, group)
+
+	nodeA, nodeB := &proxyNamed{name: "node-a"}, &proxyNamed{name: "node-b"}
+	dial := &C.Metadata{UUID: "dial", SmartTarget: target, WildcardTarget: "example.com"}
+	s.adoptUnwrapWinner(dial, nodeA, s.store.UnwrapEpoch())
+
+	inFlight := s.store.UnwrapEpoch()
+	s.store.DeleteUnwrapResult(group, s.configName, target)
+	s.store.StoreUnwrapResult(group, s.configName, target, []C.Proxy{nodeB, nodeA})
+
+	s.adoptUnwrapWinner(dial, nodeA, inFlight)
+	if names, _ := s.store.GetUnwrapResult(group, s.configName, target); !slices.Equal(names, []string{"node-b", "node-a"}) {
+		t.Fatalf("the refreshed pin is %v, want [node-b node-a] left for a dial to confirm", names)
+	}
+}
+
+// And for a pin that was dropped because its node failed the target: the dial
+// that was still on its way to that node must not pin it again. The dials that
+// picked after the drop pass the node over, and with the pin back on it none of
+// them could move the target off it.
+func TestADialThatLandsAfterItsPinWasDroppedDoesNotPinItAgain(t *testing.T) {
+	const (
+		target = "RuleSet [Proxy]"
+		group  = "late-drop-group"
+	)
+	s := migrateGroup(t, group)
+
+	nodeA, nodeB := &proxyNamed{name: "node-a"}, &proxyNamed{name: "node-b"}
+	dial := &C.Metadata{UUID: "dial", SmartTarget: target, WildcardTarget: "example.com"}
+	s.adoptUnwrapWinner(dial, nodeA, s.store.UnwrapEpoch())
+
+	inFlight := s.store.UnwrapEpoch()
+	s.store.DeleteUnwrapResult(group, s.configName, target)
+	afterDrop := s.store.UnwrapEpoch()
+
+	s.adoptUnwrapWinner(dial, nodeA, inFlight)
+	if names, _ := s.store.GetUnwrapResult(group, s.configName, target); len(names) != 0 {
+		t.Fatalf("the dropped pin is back as %v", names)
+	}
+	s.adoptUnwrapWinner(dial, nodeB, afterDrop)
+	if names, _ := s.store.GetUnwrapResult(group, s.configName, target); !slices.Equal(names, []string{"node-b"}) {
+		t.Fatalf("the target is pinned to %v, want node-b, where a dial that picked after the drop landed", names)
 	}
 }
 

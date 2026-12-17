@@ -16,6 +16,9 @@ const (
 	// DecisionSiteSlow: a site turned out as slow through a second node, and
 	// the node ruled out for it was released.
 	DecisionSiteSlow = "site-slow"
+	// DecisionSiteRefusal: a site refused node after node, so the refusal is
+	// its own and no node was ruled out for it.
+	DecisionSiteRefusal = "site-refusal"
 )
 
 const decisionLogSize = 128

@@ -297,6 +297,9 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 		return batch, timeout
 	}
 
+	// read before the nodes of this dial are picked; see AdoptUnwrapResult
+	chosen := s.store.UnwrapEpoch()
+
 	tryDial := func(proxies []C.Proxy, pinned bool, keepPin bool) (C.Conn, error) {
 		var finalErr error
 		for i := 0; i < maxRetries; i++ {
@@ -317,7 +320,7 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 				finalErr = err
 			} else {
 				if !keepPin {
-					s.adoptUnwrapWinner(metadata, p)
+					s.adoptUnwrapWinner(metadata, p, chosen)
 				}
 				s.onDialSuccess()
 				return s.WrapConnWithMetric(c, p, metadata, connectTime), nil
@@ -341,6 +344,7 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 
 	var finalErr error
 
+	chosen := s.store.UnwrapEpoch()
 	proxies, _, keepPin := s.selectProxies(metadata, s.GetProxies(true))
 
 	limit := len(proxies)
@@ -375,7 +379,7 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 			}
 
 			if !keepPin {
-				s.adoptUnwrapWinner(metadata, proxy)
+				s.adoptUnwrapWinner(metadata, proxy, chosen)
 			}
 			s.onDialSuccess()
 			return s.WrapPacketConnWithMetric(pc, proxy, metadata, connectTime), nil
@@ -558,9 +562,13 @@ func (s *Smart) dropUnwrapPins(target string) {
 // A sticky group does not do this. Its winner steers the dials that come after
 // it and nothing else, so a connection is only ever closed for being stuck. It
 // is the choice for traffic that would rather keep a session than gain speed.
-func (s *Smart) adoptUnwrapWinner(metadata *C.Metadata, p C.Proxy) {
+//
+// chosen is the epoch the dial read before it picked p. A dial that picked
+// before the target last moved is no winner, and moves nothing; see
+// AdoptUnwrapResult.
+func (s *Smart) adoptUnwrapWinner(metadata *C.Metadata, p C.Proxy, chosen uint64) {
 	key := s.unwrapKey(metadata)
-	previous, moved := s.store.AdoptUnwrapResult(s.Name(), s.configName, key, p)
+	previous, moved := s.store.AdoptUnwrapResult(s.Name(), s.configName, key, p, chosen)
 	if !moved {
 		return
 	}
@@ -2083,8 +2091,9 @@ func (s *Smart) checkNodeQuality(state targetState, metadata *C.Metadata, proxy 
 }
 
 // markNodeFailure records a node failure for the host and for the target, otherwise every
-// host of a rule set picks its own fallback node. ttl, when set, bounds how long the
-// block lasts; see UpdateHostStatus.
+// host of a rule set picks its own fallback node. What a probe was answered by one host
+// stays with that host; see hostStatusAppliesToEveryScope. ttl, when set, bounds how long
+// the block lasts; see UpdateHostStatus.
 func (s *Smart) markNodeFailure(metadata *C.Metadata, proxyName string, isDegraded bool, checked bool, blockCode smart.BlockCode, ttl time.Duration) bool {
 	isUDP := metadata.NetWork == C.UDP
 	if isUDP && ttl == 0 {
@@ -2124,13 +2133,163 @@ func (s *Smart) applyNodeAnswer(proxy C.Proxy, metadata *C.Metadata, target, nod
 		cleared = s.exitWatch.Suspected(target, node)
 		s.exitWatch.Clear(target, node)
 	case smart.VerdictRecord:
-		if smart.NoteHostRefusal(s.configName, s.Name(), metadata.Host, node, verdict.Reason) {
+		if smart.NoteHostRefusal(s.configName, s.Name(), metadata.Host, node, verdict.Reason, smart.HostRefusalWitnesses) {
 			return false
 		}
-		s.markNodeFailure(metadata, node, true, true, smart.BlockAbnormalStatus, verdict.TTL)
-		s.noteExitEvidence(proxy, metadata.Host, target, node, verdict.Reason)
+		s.recordRefusal(proxy, metadata, target, node, verdict)
 	}
 	return cleared
+}
+
+// recordRefusal holds a refusal against node, for the site that gave it.
+func (s *Smart) recordRefusal(proxy C.Proxy, metadata *C.Metadata, target, node string, verdict smart.Verdict) {
+	s.markNodeFailure(metadata, node, true, true, smart.BlockAbnormalStatus, verdict.TTL)
+	s.noteExitEvidence(proxy, metadata.Host, target, node, verdict.Reason)
+}
+
+// settleRefusal acts on a host refusing a bare request through proxy.
+//
+// A refusal that may be the host's own says nothing about the node until the
+// host is seen to answer another one: a firewall challenges or forbids every
+// client that is not a browser, whichever node carries it. So other nodes are
+// asked first and the node is ruled out only on that contrast. When they are
+// refused as well -- enough of them, or every member there is -- the host is
+// held back and no node is blamed. Moving the site from node to node would gain
+// nothing, and would cost a browser the challenge it has already passed on the
+// exit it is on.
+//
+// A ruling is the site's alone. The rule's other sites were not asked, so their
+// pin stays and their connections are left on the node; only the site's own are
+// closed to redial, and not in a sticky group.
+func (s *Smart) settleRefusal(proxy C.Proxy, metadata *C.Metadata, verdict smart.Verdict) {
+	if smart.HostRefusalEvidence(verdict.Reason) {
+		answered, refused := s.askOtherNodes(proxy.Name(), metadata, verdict.Reason)
+		if !answered {
+			return
+		}
+		// Refused like proxy while another node was answered: the site's dials
+		// would go to them next.
+		for _, other := range refused {
+			s.ruleOutForSite(other.proxy, metadata, other.verdict)
+		}
+	}
+	s.ruleOutForSite(proxy, metadata, verdict)
+}
+
+// ruleOutForSite holds a refusal against proxy for the site that gave it, and
+// in a group that is not sticky takes the site's connections off it.
+func (s *Smart) ruleOutForSite(proxy C.Proxy, metadata *C.Metadata, verdict smart.Verdict) {
+	node, site := proxy.Name(), metadata.WildcardTarget
+	s.recordRefusal(proxy, metadata, site, node, verdict)
+	// A target that matched no rule is keyed by its site, so the pin is the
+	// site's own. Left on the node, every dial would pass it over and keep it.
+	if metadata.SmartTarget == site {
+		s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
+	}
+	closed := 0
+	if !s.sticky {
+		closed = s.closeSiteConnections(metadata.SmartTarget, site, node)
+	}
+	s.decide(smart.Decision{Kind: smart.DecisionDegraded, Target: site, From: node, Closed: closed, Detail: verdict.Reason})
+	log.Debugln("[Smart] Probe Group: [%s] - Node: [%s] - Host: [%s] avoided for [%s]: [%s]", s.Name(), node, metadata.Host, verdict.TTL, verdict.Reason)
+}
+
+// refusedWitness is a member that was asked about a refusal and refused too.
+type refusedWitness struct {
+	proxy   C.Proxy
+	verdict smart.Verdict
+}
+
+// askOtherNodes reports whether the host that refused node answers another
+// member, and which members it refused on the way to that answer. It asks the
+// members a dial for the site would go to next, until one is answered or the
+// host has refused enough of them to be held back; every refusal is a witness
+// against the host, whichever probe it came from.
+func (s *Smart) askOtherNodes(node string, metadata *C.Metadata, reason string) (answered bool, refused []refusedWitness) {
+	host, site := metadata.Host, metadata.WildcardTarget
+	// a group smaller than the usual quorum has been refused throughout once every member was
+	quorum := min(smart.HostRefusalWitnesses, len(s.GetProxies(false)))
+	if smart.NoteHostRefusal(s.configName, s.Name(), host, node, reason, quorum) {
+		s.decide(smart.Decision{Kind: smart.DecisionSiteRefusal, Target: site, Detail: reason})
+		return false, nil
+	}
+	asked := 1
+	for _, witness := range s.refusalWitnesses(node, metadata) {
+		if asked == smart.HostRefusalWitnesses {
+			break
+		}
+		name, now := witness.Name(), time.Now()
+		if !s.probeThrottle.AllowNode(site, name, now) {
+			continue
+		}
+		if !smart.AllowGlobalProbe(now) {
+			break
+		}
+		asked++
+		answer := s.probeVerdict(witness, host)
+		if !answer.Unproven {
+			// AllowNode has just marked the witness as probed. An older mark of
+			// a probe that proved nothing would make its next close read this
+			// one, which was answered, as unproven.
+			s.probeThrottle.ClearUnproven(site, name)
+		}
+		switch {
+		case answer.Action == smart.VerdictReachable:
+			s.applyNodeAnswer(witness, metadata, site, name, answer)
+			log.Debugln("[Smart] Probe Group: [%s] - Host: [%s] refuses node [%s] and answers node [%s]", s.Name(), host, node, name)
+			return true, refused
+		case answer.Action == smart.VerdictIgnore && !answer.Unproven:
+			// A redirect or a method the host does not take is no verdict on
+			// the witness, and no refusal either: the host serves it.
+			smart.NoteHostAnswer(s.configName, s.Name(), host)
+			log.Debugln("[Smart] Probe Group: [%s] - Host: [%s] refuses node [%s] and serves node [%s]: [%s]", s.Name(), host, node, name, answer.Reason)
+			return true, refused
+		case answer.Action == smart.VerdictRecord && smart.HostRefusalEvidence(answer.Reason):
+			s.probeThrottle.NoteFailure(site, name, time.Now())
+			if smart.NoteHostRefusal(s.configName, s.Name(), host, name, answer.Reason, quorum) {
+				s.decide(smart.Decision{Kind: smart.DecisionSiteRefusal, Target: site, Detail: reason})
+				return false, nil
+			}
+			refused = append(refused, refusedWitness{proxy: witness, verdict: answer})
+		}
+	}
+	log.Debugln("[Smart] Probe Group: [%s] - Node: [%s] - Host: [%s] left unchanged, no other node answered it: [%s]", s.Name(), node, host, reason)
+	return false, nil
+}
+
+// refusalWitnesses lists the members that can tell whether a site refuses node
+// alone: the ones its dials are not kept off, nearest first.
+func (s *Smart) refusalWitnesses(node string, metadata *C.Metadata) []C.Proxy {
+	all := s.GetProxies(false)
+	if len(all) < 2 {
+		return nil
+	}
+	proxyByName := uniqueProxiesByName(all)
+	blockedNodes := s.store.GetBlockedNodes(s.Name(), s.configName)
+
+	witnesses := make([]C.Proxy, 0, len(all)-1)
+	delays := make(map[string]uint16, len(all)-1)
+	for name, p := range proxyByName {
+		if name == node {
+			continue
+		}
+		if _, ok := p.(smart.StatusProber); !ok {
+			continue
+		}
+		if s.avoidsMember(name, metadata, proxyByName, blockedNodes) || s.exitWatch.Suspected(metadata.WildcardTarget, name) {
+			continue
+		}
+		witnesses = append(witnesses, p)
+		delays[name] = p.LastDelayForTestUrl(s.testUrl)
+	}
+	sort.Slice(witnesses, func(i, j int) bool {
+		a, b := witnesses[i].Name(), witnesses[j].Name()
+		if delays[a] != delays[b] {
+			return delays[a] < delays[b]
+		}
+		return a < b
+	})
+	return witnesses
 }
 
 func (s *Smart) checkHostStatus() {
@@ -2242,9 +2401,11 @@ func (s *Smart) probeAfterClose(metadata *C.Metadata, proxy C.Proxy, eligible bo
 	go func() {
 		defer s.finishBackgroundWork()
 		defer done()
-		defer s.probeThrottle.ClearPending(clone.WildcardTarget, nodeName)
 
 		verdict := s.probeVerdict(proxy, clone.Host)
+		// Cleared here and not at the end: other nodes may be asked next, and a
+		// close on this node meanwhile would read its answered probe as stalled.
+		s.probeThrottle.ClearPending(clone.WildcardTarget, nodeName)
 		if verdict.Action == smart.VerdictIgnore {
 			if verdict.Unproven {
 				at := time.Now()
@@ -2271,11 +2432,7 @@ func (s *Smart) probeAfterClose(metadata *C.Metadata, proxy C.Proxy, eligible bo
 		}
 
 		s.probeThrottle.NoteFailure(clone.WildcardTarget, nodeName, time.Now())
-		s.applyNodeAnswer(proxy, clone, clone.WildcardTarget, nodeName, verdict)
-		closed := s.closeDegradedConnections(clone, nodeName, clone.SmartTarget, s.sticky || !s.ruleExcluded(clone.SmartTarget, nodeName))
-		s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(clone))
-		s.decide(smart.Decision{Kind: smart.DecisionDegraded, Target: s.unwrapKey(clone), From: nodeName, Closed: closed, Detail: verdict.Reason})
-		log.Debugln("[Smart] Probe Group: [%s] - Node: [%s] - Host: [%s] avoided for [%s]: [%s]", s.Name(), nodeName, clone.Host, verdict.TTL, verdict.Reason)
+		s.settleRefusal(proxy, clone, verdict)
 	}()
 }
 
@@ -2682,7 +2839,9 @@ func (s *Smart) waitBackgroundWork() {
 // lifted from one still excludes the node at dial time -- which is what used to
 // happen, because only the blocking verdicts propagated.
 func hostStatusAppliesToEveryScope(isDegraded, failedBlock, checked bool, blockCode smart.BlockCode) bool {
-	if blockCode == smart.BlockStalled {
+	// What one site answered a probe is no verdict on the rule's other sites:
+	// written to the rule, one site's firewall took its node from all of them.
+	if blockCode == smart.BlockStalled || blockCode == smart.BlockAbnormalStatus {
 		return false
 	}
 	if isDegraded || failedBlock {

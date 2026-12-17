@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/common/lru"
@@ -50,6 +51,19 @@ type UnwrapMap struct {
 	// Settled is set once a dial has succeeded on Proxies[0]. A ranking that a
 	// refresh wrote is not settled: nothing has dialed its head yet.
 	Settled bool `json:"-"`
+	// Epoch is the pin's place in the order of every decision about a pin: a
+	// refresh ranked Proxies[0] first, a dial moved the target onto it, or the
+	// pin was dropped, which leaves an entry without proxies. See UnwrapEpoch.
+	Epoch uint64 `json:"-"`
+}
+
+// unwrapEpoch counts the decisions about pins, of every target together.
+var unwrapEpoch atomic.Uint64
+
+// UnwrapEpoch is read by a dial before it picks its nodes. A pin with a later
+// epoch was decided after that, on something the dial did not know.
+func (s *Store) UnwrapEpoch() uint64 {
+	return unwrapEpoch.Load()
 }
 
 type NodesWithWeights struct {
@@ -197,7 +211,7 @@ func (s *Store) StoreUnwrapResult(group, config string, target string, proxies [
 		for i, p := range proxies {
 			names[i] = p.Name()
 		}
-		unwrapCache.Set(targetKey, UnwrapMap{Proxies: names})
+		unwrapCache.Set(targetKey, UnwrapMap{Proxies: names, Epoch: unwrapEpoch.Add(1)})
 	}
 }
 
@@ -207,7 +221,15 @@ func (s *Store) StoreUnwrapResult(group, config string, target string, proxies [
 // dial had confirmed yet. A pin already settled on proxy is left as it is, its
 // expiry included. previous is the node that headed the pin before, empty when
 // there was no pin.
-func (s *Store) AdoptUnwrapResult(group, config, target string, proxy C.Proxy) (previous string, moved bool) {
+//
+// chosen is the UnwrapEpoch the dial read before it picked its node. A dial
+// that picked before the pin was last decided, and landed on another node than
+// that decision's, lost to it while in flight and changes nothing. Otherwise
+// the dials still on their way to the old node take the pin back one by one,
+// the ones that followed the new head take it again, and each turn closes the
+// other side's connections. The same goes for a pin that was dropped: the dial
+// that was on its way to the node it was dropped for must not pin it again.
+func (s *Store) AdoptUnwrapResult(group, config, target string, proxy C.Proxy, chosen uint64) (previous string, moved bool) {
 	if target == "" {
 		return "", false
 	}
@@ -219,7 +241,10 @@ func (s *Store) AdoptUnwrapResult(group, config, target string, proxy C.Proxy) (
 		previous = existing.Proxies[0]
 	}
 	if previous != name {
-		unwrapCache.Set(targetKey, UnwrapMap{Proxies: []string{name}, Settled: true})
+		if existing.Epoch > chosen {
+			return previous, false
+		}
+		unwrapCache.Set(targetKey, UnwrapMap{Proxies: []string{name}, Settled: true, Epoch: unwrapEpoch.Add(1)})
 		return previous, true
 	}
 	if existing.Settled {
@@ -251,7 +276,9 @@ func (s *Store) DeleteUnwrapResult(group, config string, target string) {
 		return
 	}
 
-	unwrapCache.Delete(FormatDBKey(config, group, target))
+	// Left behind without proxies, which every reader takes for no pin: the
+	// epoch is what tells a dial that the pin was dropped after it picked.
+	unwrapCache.Set(FormatDBKey(config, group, target), UnwrapMap{Epoch: unwrapEpoch.Add(1)})
 }
 
 func (s *Store) UpdateBlockedNodesCache(group, config string, updates map[string]*NodeState) {

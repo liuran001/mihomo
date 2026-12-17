@@ -38,6 +38,7 @@ const (
 
 	probeMaxBlockTTL = 30 * time.Minute
 
+	ReasonChallenge     = "challenge"
 	ReasonForbidden     = "forbidden"
 	ReasonOriginError   = "origin error"
 	ReasonEdgeError     = "edge error"
@@ -48,7 +49,8 @@ const (
 // A host that several independent nodes refuse, and that no node has answered since its
 // last success, is held until the ttl; one probation refusal then arms the next hold.
 const (
-	hostBackoffMinNodes   = 3
+	// HostRefusalWitnesses is how many nodes a host has to refuse to be held.
+	HostRefusalWitnesses  = 3
 	hostBackoffMaxEntries = 4096
 )
 
@@ -155,7 +157,7 @@ type (
 func ClassifyResponse(status int, header http.Header, body []byte, now time.Time) Verdict {
 	switch {
 	case isChallenge(header):
-		return record(probeDefaultBlockTTL, "challenge")
+		return record(probeDefaultBlockTTL, ReasonChallenge)
 	case status == http.StatusTooManyRequests:
 		return record(rateLimitTTL(header, now), "rate limited")
 	case status == http.StatusForbidden && isRateLimited(header, now):
@@ -374,18 +376,20 @@ func (t *ProbeThrottle) AllowNode(target, node string, now time.Time) bool {
 	return true
 }
 
-// hostRefusalEvidence: refusals that blame the host itself, not a per node quota.
-func hostRefusalEvidence(reason string) bool {
+// HostRefusalEvidence: refusals that may be the host's own, not a per node quota. A
+// challenge is one: a firewall gives it to every client that is not a browser.
+func HostRefusalEvidence(reason string) bool {
 	switch reason {
-	case ReasonRegionUnavailable, ReasonForbidden, ReasonOriginError, ReasonCertAuthority, ReasonCertHostname:
+	case ReasonChallenge, ReasonRegionUnavailable, ReasonForbidden, ReasonOriginError, ReasonCertAuthority, ReasonCertHostname:
 		return true
 	}
 	return false
 }
 
-// NoteHostRefusal records a refusal, true while the host is held back.
-func NoteHostRefusal(config, group, host, node, reason string) bool {
-	if host == "" || node == "" || !hostRefusalEvidence(reason) {
+// NoteHostRefusal records a refusal, true while the host is held back. quorum is how many
+// nodes have to refuse for that: HostRefusalWitnesses, or every node there is to ask.
+func NoteHostRefusal(config, group, host, node, reason string, quorum int) bool {
+	if host == "" || node == "" || !HostRefusalEvidence(reason) {
 		return false
 	}
 	now := time.Now()
@@ -428,7 +432,7 @@ func NoteHostRefusal(config, group, host, node, reason string) bool {
 		}
 	}
 	state.updated = nowNano
-	if len(state.nodes) < hostBackoffMinNodes {
+	if len(state.nodes) < quorum {
 		hostBackoffTable.entries[key] = state
 		return false
 	}
