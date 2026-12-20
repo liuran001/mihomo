@@ -382,7 +382,8 @@ CGO_ENABLED=0 GOARCH=amd64 \
 - GPT 6 Astra
 - GPT 6.1 Sol
 - GPT 5.6 Sol
-- Gemini 3.8 Flash: 本文档编写
+- Gemini 3.8 Flash
+- Gemini 4 Neon
 
 ## 许可证
 
