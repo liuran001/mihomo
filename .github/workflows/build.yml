@@ -348,57 +348,71 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.version != '' }}
     needs: [build]
     runs-on: ubuntu-latest
+    env:
+      CURRENTVERSION: ${{ github.event.inputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
         with:
-          ref: Meta
+          ref: ${{ github.sha }}
           fetch-depth: '0'
           fetch-tags: 'true'
 
-      - name: Get tags
+      - name: Check the release source
         run: |
-          echo "CURRENTVERSION=${{ github.event.inputs.version }}" >> $GITHUB_ENV
-          git fetch --tags
-          echo "PREVERSION=$(git describe --tags --abbrev=0 HEAD)" >> $GITHUB_ENV
+          if [ "${{ github.ref }}" != "refs/heads/Alpha" ]; then
+            echo "::error::Release from the Alpha branch, not ${{ github.ref }}"
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/${CURRENTVERSION}" >/dev/null; then
+            echo "::error::Tag ${CURRENTVERSION} already exists"
+            exit 1
+          fi
 
-      - name: Force push Alpha branch to Meta
+      - name: Get the previous release tag
+        run: |
+          echo "PREVERSION=$(git describe --tags --abbrev=0 --match 'v*' HEAD 2>/dev/null || true)" >> $GITHUB_ENV
+
+      - name: Tag the built commit
         run: |
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
           git config --global user.name "github-actions[bot]"
-          git fetch origin Alpha:Alpha
-          git push origin Alpha:Meta --force
+          git tag "${CURRENTVERSION}" "${{ github.sha }}"
+          git push origin "${CURRENTVERSION}"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Tag the commit on Alpha
+      - name: Release notes
         run: |
-          git checkout Alpha 
-          git tag ${{ github.event.inputs.version }}
-          git push origin ${{ github.event.inputs.version }}
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          notes=".github/release/notes/${CURRENTVERSION}.md"
+          if [ -f "$notes" ]; then
+            cp "$notes" release.md
+          elif [ -n "${PREVERSION}" ]; then
+            bash ./.github/genReleaseNote.sh -v "${PREVERSION}...${CURRENTVERSION}"
+          else
+            echo "::error::No $notes and no earlier v* tag to generate notes from"
+            exit 1
+          fi
+          cat release.md
 
-      - name: Generate release notes
-        run: |
-            cp ./.github/genReleaseNote.sh ./
-            bash ./genReleaseNote.sh -v ${PREVERSION}...${CURRENTVERSION}
-            rm ./genReleaseNote.sh
-  
       - uses: actions/download-artifact@v8
         with:
           path: bin/
           merge-multiple: true
-  
-      - name: Display structure of downloaded files
-        run: ls -R
-        working-directory: bin
-  
+
+      - name: Calculate checksums
+        run: |
+          cd bin/
+          find . -type f -not -name "checksums.*" -not -name "version.txt" | sort | xargs sha256sum > checksums.txt
+          cat checksums.txt
+        shell: bash
+
       - name: Upload Release
         uses: softprops/action-gh-release@v3
         if: ${{ success() }}
         with:
           tag_name: ${{ github.event.inputs.version }}
+          name: "Mihomo ${{ github.event.inputs.version }}"
           files: bin/*
           body_path: release.md
 
