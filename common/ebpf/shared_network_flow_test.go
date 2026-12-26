@@ -45,9 +45,9 @@ func TestSharedNetworkTCPReleaseGrace(t *testing.T) {
 		t.Fatal("last release did not select TCP flow for grace period")
 	}
 	now := time.Now()
-	backend.deferTCPFlowReleaseLocked(flow, now)
-	delay, available := backend.NextTCPFlowReleaseDelay(now)
-	if !available || delay != sharedNetworkTCPReleaseGrace {
+	backend.deferFlowReleaseLocked(flow, now)
+	delay, available := backend.NextFlowReleaseDelay(now)
+	if !available || delay != sharedNetworkReleaseGrace {
 		t.Fatalf("unexpected cached release deadline: available=%v delay=%v", available, delay)
 	}
 	backend.retainFlowLocked(flow)
@@ -56,15 +56,29 @@ func TestSharedNetworkTCPReleaseGrace(t *testing.T) {
 	}
 	// The cached deadline may be stale after a retain, but it never wakes later
 	// than required and is recomputed by the resulting flush.
-	if delay, available = backend.NextTCPFlowReleaseDelay(now); !available || delay != sharedNetworkTCPReleaseGrace {
+	if delay, available = backend.NextFlowReleaseDelay(now); !available || delay != sharedNetworkReleaseGrace {
 		t.Fatalf("unexpected conservative release deadline: available=%v delay=%v", available, delay)
+	}
+}
+
+// A datagram that carries the flow's token may still be queued when its session
+// expires, so the last release must leave the flow in place for the grace.
+func TestSharedNetworkUDPReleaseIsDeferred(t *testing.T) {
+	backend := &SharedNetworkBackend{runtime: new(sharedNetworkRuntime)}
+	flow := SharedNetworkFlowHandle{originalKey: sharedNetworkOriginalKey{Protocol: ProtocolUDP}, generation: 11}
+	backend.retainFlowLocked(flow)
+	if err := backend.ReleaseFlow(&flow); err != nil {
+		t.Fatal(err)
+	}
+	if _, waiting := backend.flowReleases[flow]; !waiting {
+		t.Fatal("released UDP flow was deleted without a grace")
 	}
 }
 
 func BenchmarkSharedNetworkTCPReleaseLaterDeadline(b *testing.B) {
 	backend := &SharedNetworkBackend{flowWake: make(chan struct{}, 1)}
 	now := time.Now()
-	backend.deferTCPFlowReleaseLocked(SharedNetworkFlowHandle{}, now)
+	backend.deferFlowReleaseLocked(SharedNetworkFlowHandle{}, now)
 	<-backend.flowWake
 	flows := make([]SharedNetworkFlowHandle, 1024)
 	for index := range flows {
@@ -73,7 +87,7 @@ func BenchmarkSharedNetworkTCPReleaseLaterDeadline(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for index := range b.N {
-		backend.deferTCPFlowReleaseLocked(flows[index%len(flows)], now.Add(time.Second))
+		backend.deferFlowReleaseLocked(flows[index%len(flows)], now.Add(time.Second))
 		select {
 		case <-backend.flowWake:
 		default:
@@ -86,7 +100,7 @@ func TestSharedNetworkFlowWakeOnlyForNewWorkOrEarlierDeadline(t *testing.T) {
 	expectWake := func(want bool) {
 		t.Helper()
 		select {
-		case <-backend.TCPFlowWake():
+		case <-backend.FlowWake():
 			if !want {
 				t.Fatal("unchanged maintenance deadline or occupancy woke the janitor")
 			}
@@ -108,16 +122,16 @@ func TestSharedNetworkFlowWakeOnlyForNewWorkOrEarlierDeadline(t *testing.T) {
 		t.Fatal("last owner did not release the flow")
 	}
 	now := time.Now()
-	backend.deferTCPFlowReleaseLocked(flow, now)
+	backend.deferFlowReleaseLocked(flow, now)
 	expectWake(true)
-	backend.deferTCPFlowReleaseLocked(SharedNetworkFlowHandle{generation: 2}, now.Add(time.Second))
+	backend.deferFlowReleaseLocked(SharedNetworkFlowHandle{generation: 2}, now.Add(time.Second))
 	expectWake(false)
 	if len(backend.flowReleases) != 2 {
 		t.Fatal("later release was not retained for the scheduled flush")
 	}
-	backend.deferTCPFlowReleaseLocked(SharedNetworkFlowHandle{generation: 3}, now.Add(-time.Second))
+	backend.deferFlowReleaseLocked(SharedNetworkFlowHandle{generation: 3}, now.Add(-time.Second))
 	expectWake(true)
-	if delay, available := backend.NextTCPFlowReleaseDelay(now); !available || delay != sharedNetworkTCPReleaseGrace-time.Second {
+	if delay, available := backend.NextFlowReleaseDelay(now); !available || delay != sharedNetworkReleaseGrace-time.Second {
 		t.Fatalf("earlier release was not scheduled: delay=%s available=%v", delay, available)
 	}
 }

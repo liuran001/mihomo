@@ -11,7 +11,10 @@ import (
 	E "github.com/metacubex/sing/common/exceptions"
 )
 
-const sharedNetworkTCPReleaseGrace = time.Second
+// sharedNetworkReleaseGrace keeps a released flow for packets that were already
+// rewritten with its token: a TCP tuple in its closing exchange, or a datagram
+// still in the listener's queue when its session expired.
+const sharedNetworkReleaseGrace = time.Second
 
 type SharedNetworkConfig struct {
 	ListenerPort uint16

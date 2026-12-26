@@ -23,17 +23,17 @@ type testFlowJanitorBackend struct {
 	flushes         atomic.Int64
 }
 
-func (b *testFlowJanitorBackend) NextTCPFlowReleaseDelay(now time.Time) (time.Duration, bool) {
+func (b *testFlowJanitorBackend) NextFlowReleaseDelay(now time.Time) (time.Duration, bool) {
 	return max(b.releaseDeadline.Sub(now), 0), !b.releaseDeadline.IsZero()
 }
 
-func (b *testFlowJanitorBackend) FlushReleasedTCPFlows(time.Time, uint32) (uint32, error) {
+func (b *testFlowJanitorBackend) FlushReleasedFlows(time.Time, uint32) (uint32, error) {
 	b.flushes.Add(1)
 	b.releaseDeadline = time.Time{}
 	return 1, nil
 }
 
-func (b *testFlowJanitorBackend) TCPFlowWake() <-chan struct{} { return b.wake }
+func (b *testFlowJanitorBackend) FlowWake() <-chan struct{} { return b.wake }
 func (b *testFlowJanitorBackend) KnownFlowUsage() ECommon.MapUsage {
 	return ECommon.MapUsage{Entries: 80, Capacity: 100}
 }

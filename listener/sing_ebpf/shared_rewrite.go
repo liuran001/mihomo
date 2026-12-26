@@ -284,9 +284,9 @@ func (s *sharedRewrite) runFlowJanitor(ctx context.Context, done chan<- struct{}
 }
 
 type sharedFlowJanitorBackend interface {
-	NextTCPFlowReleaseDelay(time.Time) (time.Duration, bool)
-	FlushReleasedTCPFlows(time.Time, uint32) (uint32, error)
-	TCPFlowWake() <-chan struct{}
+	NextFlowReleaseDelay(time.Time) (time.Duration, bool)
+	FlushReleasedFlows(time.Time, uint32) (uint32, error)
+	FlowWake() <-chan struct{}
 	KnownFlowUsage() ECommon.MapUsage
 	TokenReservationFailures() (uint64, error)
 	SweepOrphanedFlows(time.Duration, uint32) (ECommon.SharedNetworkFlowSweepResult, error)
@@ -331,7 +331,7 @@ func runSharedFlowJanitor(ctx context.Context, backend sharedFlowJanitorBackend,
 	var releaseTimer *time.Timer
 	var releaseTimerChannel <-chan time.Time
 	resetReleaseTimer := func(backend sharedFlowJanitorBackend) {
-		delay, available := backend.NextTCPFlowReleaseDelay(time.Now())
+		delay, available := backend.NextFlowReleaseDelay(time.Now())
 		if !available {
 			if releaseTimer != nil {
 				releaseTimer.Stop()
@@ -384,7 +384,7 @@ func runSharedFlowJanitor(ctx context.Context, backend sharedFlowJanitorBackend,
 			sweepRequested = true
 		case <-pressureTimerChannel:
 			sweepRequested = true
-		case <-backend.TCPFlowWake():
+		case <-backend.FlowWake():
 			resetReleaseTimer(backend)
 			knownPressure, sweepRequested = updateSharedFlowWakeState(
 				pressure,
@@ -401,9 +401,9 @@ func runSharedFlowJanitor(ctx context.Context, backend sharedFlowJanitorBackend,
 		}
 		now := time.Now()
 		if !sweepRequested {
-			_, flushErr := backend.FlushReleasedTCPFlows(now, sharedFlowReleaseFlushBudget)
+			_, flushErr := backend.FlushReleasedFlows(now, sharedFlowReleaseFlushBudget)
 			if flushErr != nil {
-				warn("flush released shared-network TCP flows: ", flushErr)
+				warn("flush released shared-network flows: ", flushErr)
 			}
 			resetReleaseTimer(backend)
 			continue

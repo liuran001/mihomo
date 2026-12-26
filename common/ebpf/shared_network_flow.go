@@ -251,19 +251,15 @@ func (b *SharedNetworkBackend) ReleaseFlow(flow *SharedNetworkFlowHandle) error 
 	if !b.releaseFlowReferenceLocked(*flow) {
 		return nil
 	}
-	if flow.originalKey.Protocol == ProtocolTCP {
-		b.deferTCPFlowReleaseLocked(*flow, time.Now())
-		return nil
-	}
-	_, err := b.deleteFlowGenerationLocked(*flow)
-	return err
+	b.deferFlowReleaseLocked(*flow, time.Now())
+	return nil
 }
 
-func (b *SharedNetworkBackend) deferTCPFlowReleaseLocked(flow SharedNetworkFlowHandle, now time.Time) {
+func (b *SharedNetworkBackend) deferFlowReleaseLocked(flow SharedNetworkFlowHandle, now time.Time) {
 	if b.flowReleases == nil {
 		b.flowReleases = make(map[SharedNetworkFlowHandle]time.Time)
 	}
-	deadline := now.Add(sharedNetworkTCPReleaseGrace)
+	deadline := now.Add(sharedNetworkReleaseGrace)
 	b.flowReleases[flow] = deadline
 	if b.flowReleaseDeadline.IsZero() || deadline.Before(b.flowReleaseDeadline) {
 		b.flowReleaseDeadline = deadline
@@ -280,14 +276,14 @@ func (b *SharedNetworkBackend) signalFlowWake() {
 	}
 }
 
-func (b *SharedNetworkBackend) TCPFlowWake() <-chan struct{} {
+func (b *SharedNetworkBackend) FlowWake() <-chan struct{} {
 	if b == nil {
 		return nil
 	}
 	return b.flowWake
 }
 
-func (b *SharedNetworkBackend) NextTCPFlowReleaseDelay(now time.Time) (time.Duration, bool) {
+func (b *SharedNetworkBackend) NextFlowReleaseDelay(now time.Time) (time.Duration, bool) {
 	if b == nil {
 		return 0, false
 	}
@@ -371,7 +367,7 @@ func (b *SharedNetworkBackend) retainFlowLocked(flow SharedNetworkFlowHandle) {
 	}
 }
 
-func (b *SharedNetworkBackend) FlushReleasedTCPFlows(now time.Time, budget uint32) (uint32, error) {
+func (b *SharedNetworkBackend) FlushReleasedFlows(now time.Time, budget uint32) (uint32, error) {
 	if b == nil {
 		return 0, errBackendClosed
 	}
