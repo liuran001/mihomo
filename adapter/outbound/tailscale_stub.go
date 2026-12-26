@@ -24,6 +24,7 @@ type TailscaleOption struct {
 	ExitNodeAllowLANAccess *bool    `proxy:"exit-node-allow-lan-access,omitempty"`
 	AdvertiseRoutes        []string `proxy:"advertise-routes,omitempty"`
 	AdvertiseExitNode      bool     `proxy:"advertise-exit-node,omitempty"`
+	AdvertiseTags          []string `proxy:"advertise-tags,omitempty"`
 }
 
 func NewTailscale(option TailscaleOption) (*Tailscale, error) {
