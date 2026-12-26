@@ -18,6 +18,15 @@ import (
 
 const tcReturnFilterHandle = 0x5349
 
+// tcNamespaceTimeWaitPath bounds the TIME_WAIT sockets of the namespace that
+// reads it, so inside the private namespace it is that namespace's own.
+const tcNamespaceTimeWaitPath = "/proc/sys/net/ipv4/tcp_max_tw_buckets"
+
+func tcOptionalSysctlUnavailable(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) ||
+		errors.Is(err, os.ErrInvalid) || errors.Is(err, unix.EROFS)
+}
+
 // The veth can carry a full original packet; the route metric constrains only
 // replies. The private IP stack performs TCP segmentation/UDP fragmentation
 // before the TC return hook, which otherwise bypasses host IP output.
@@ -154,14 +163,31 @@ func (d *tcDeliveryLink) configureIsolatedPeer(repair bool) (bool, error) {
 			}
 		}
 	}
-	for _, setting := range []struct{ device, name, value string }{
-		{"all", "rp_filter", "0"}, {"default", "rp_filter", "0"},
-		{d.deliveryName, "rp_filter", "0"}, {d.deliveryName, "accept_local", "1"},
-		{d.deliveryName, "route_localnet", "1"},
+	for _, setting := range []struct {
+		path, value string
+		optional    bool
+	}{
+		{path: tcInterfaceSysctlPath("all", "rp_filter"), value: "0"},
+		{path: tcInterfaceSysctlPath("default", "rp_filter"), value: "0"},
+		{path: tcInterfaceSysctlPath(d.deliveryName, "rp_filter"), value: "0"},
+		{path: tcInterfaceSysctlPath(d.deliveryName, "accept_local"), value: "1"},
+		{path: tcInterfaceSysctlPath(d.deliveryName, "route_localnet"), value: "1"},
+		// The proxy side closes first whenever the remote server does, which
+		// would leave a TIME_WAIT socket here. When the client then reuses the
+		// tuple, the delivery lookup assigns its SYN to that socket, and the
+		// kernel only recycles one for a listener on the original destination
+		// port, which the transparent listener is not. The SYN is dropped and
+		// the client retries a second later. Nothing but these sockets lives in
+		// the namespace, so it keeps no TIME_WAIT state. Vendor kernels may
+		// omit or protect the sysctl; delivery works without it.
+		{path: tcNamespaceTimeWaitPath, value: "0", optional: true},
 	} {
-		path := tcInterfaceSysctlPath(setting.device, setting.name)
+		path := setting.path
 		value, err := os.ReadFile(path)
 		if err != nil {
+			if setting.optional && tcOptionalSysctlUnavailable(err) {
+				continue
+			}
 			return false, err
 		}
 		if strings.TrimSpace(string(value)) == setting.value {
@@ -170,6 +196,9 @@ func (d *tcDeliveryLink) configureIsolatedPeer(repair bool) (bool, error) {
 		healthy = false
 		if repair {
 			if _, _, err = setTCSysctl(path, setting.value); err != nil {
+				if setting.optional && tcOptionalSysctlUnavailable(err) {
+					continue
+				}
 				return false, err
 			}
 		}
