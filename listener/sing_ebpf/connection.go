@@ -221,11 +221,7 @@ func (i *Inbound) newTCPacket(backend *ECommon.TCBackend, data []byte, destinati
 	// later packet of the flow skips the map syscall and the state write.
 	bound, sharedPath := i.udpClientTable.hasDirectBinding(client, destination)
 	if !bound {
-		assignment, err := backend.LookupAssignment(ECommon.ProtocolUDP, client, destination, interfaceIndex, false)
-		if err != nil && interfaceIndex != 0 {
-			interfaceIndex = 0
-			assignment, err = backend.LookupAssignment(ECommon.ProtocolUDP, client, destination, 0, false)
-		}
+		assignment, assignedIndex, err := lookupTCUDPAssignment(backend, client, destination, interfaceIndex)
 		if err != nil {
 			i.udpWarnings.originalDestination.warn(i.logWarn, "lookup TC eBPF UDP assignment: ", err)
 			_ = pool.Put(data)
@@ -247,7 +243,7 @@ func (i *Inbound) newTCPacket(backend *ECommon.TCBackend, data []byte, destinati
 		}
 		i.udpClientTable.setDirectBinding(client, destination, sourceMAC, assignment.SocketCookie, sharedPath, func() {
 			handle.Release()
-			if err := backend.DeleteUDPAssignment(client, destination, interfaceIndex, assignment); err != nil {
+			if err := backend.DeleteUDPAssignment(client, destination, assignedIndex, assignment); err != nil {
 				i.udpWarnings.cleanup.warn(i.logWarn, "retire TC UDP assignment: ", err)
 			}
 		}, handle)
@@ -258,6 +254,34 @@ func (i *Inbound) newTCPacket(backend *ECommon.TCBackend, data []byte, destinati
 		return
 	}
 	i.forwardLocalUDP(data, client, destination, false)
+}
+
+// lookupTCUDPAssignment finds the record a datagram was delivered under and the
+// interface index it is stored with. A live record goes first; a retired one
+// belongs to a datagram that was already queued here when its session closed.
+func lookupTCUDPAssignment(backend *ECommon.TCBackend, client, destination netip.AddrPort, interfaceIndex uint32) (ECommon.TCAssignment, uint32, error) {
+	indexes := [...]uint32{interfaceIndex, 0}
+	candidates := indexes[:]
+	if interfaceIndex == 0 {
+		candidates = indexes[:1]
+	}
+	var (
+		assignment ECommon.TCAssignment
+		err        error
+	)
+	for _, index := range candidates {
+		if assignment, err = backend.LookupAssignment(ECommon.ProtocolUDP, client, destination, index, false); err == nil {
+			return assignment, index, nil
+		}
+	}
+	if errors.Is(err, unix.ENOENT) {
+		for _, index := range candidates {
+			if retired, retiredErr := backend.LookupRetiredUDPAssignment(client, destination, index); retiredErr == nil {
+				return retired, index, nil
+			}
+		}
+	}
+	return ECommon.TCAssignment{}, 0, err
 }
 
 // forwardLocalUDP forwards a UDP datagram from a local or TC client to the

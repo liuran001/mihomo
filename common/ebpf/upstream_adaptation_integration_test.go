@@ -213,6 +213,10 @@ func TestTCUDPAssignmentRetirementIntegration(t *testing.T) {
 	if _, err = b.LookupAssignment(ProtocolUDP, src, dst, 3, false); !errors.Is(err, unix.ENOENT) {
 		t.Fatalf("retired assignment still visible: %v", err)
 	}
+	// A datagram queued before the session closed is still described by it.
+	if got, err := b.LookupRetiredUDPAssignment(src, dst, 3); err != nil || got != newer {
+		t.Fatalf("retired assignment lost: %+v %v", got, err)
+	}
 	key, _ := makeTCAssignKey(ProtocolUDP, src, dst, 3)
 	var kept TCAssignment
 	if err = lookupMap(b.assignmentMapFD, unsafe.Pointer(&key), unsafe.Pointer(&kept)); err != nil || kept != newer {

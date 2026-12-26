@@ -614,6 +614,19 @@ func (b *TCBackend) TCPListenerLookupMode() string {
 }
 
 func (b *TCBackend) LookupAssignment(protocol uint8, source, destination netip.AddrPort, interfaceIndex uint32, remove bool) (TCAssignment, error) {
+	return b.lookupAssignment(protocol, source, destination, interfaceIndex, remove, false)
+}
+
+// LookupRetiredUDPAssignment is for a datagram that was already delivered when
+// the session of its tuple closed: closing retires the record the datagram was
+// delivered under, while it waits in the listener's queue. The record still
+// describes it, and the next packet of the tuple publishes a new one. Use this
+// only after LookupAssignment found no live record.
+func (b *TCBackend) LookupRetiredUDPAssignment(source, destination netip.AddrPort, interfaceIndex uint32) (TCAssignment, error) {
+	return b.lookupAssignment(ProtocolUDP, source, destination, interfaceIndex, false, true)
+}
+
+func (b *TCBackend) lookupAssignment(protocol uint8, source, destination netip.AddrPort, interfaceIndex uint32, remove, allowRetired bool) (TCAssignment, error) {
 	key, err := makeTCAssignKey(protocol, source, destination, interfaceIndex)
 	if err != nil {
 		return TCAssignment{}, err
@@ -627,7 +640,7 @@ func (b *TCBackend) LookupAssignment(protocol uint8, source, destination netip.A
 	if err = lookupMap(b.assignmentMapFD, unsafe.Pointer(&key), unsafe.Pointer(&assignment)); err != nil {
 		return TCAssignment{}, err
 	}
-	if assignment.Generation != 0 {
+	if assignment.Generation != 0 && !allowRetired {
 		identity := tcRetiredKey{Flow: key, Generation: assignment.Generation}
 		var retired uint8
 		if err = lookupMap(b.runtime.maps["tc_retired_assignment"].FD(), unsafe.Pointer(&identity), unsafe.Pointer(&retired)); err == nil {
