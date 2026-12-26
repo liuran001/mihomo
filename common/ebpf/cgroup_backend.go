@@ -117,6 +117,7 @@ type CgroupBackend struct {
 	hostIPv4              []netip.Prefix
 	hostIPv6              []netip.Prefix
 	cgroupPath            string
+	netnsCookie           uint64
 	redirectIPv4          netip.Prefix
 	redirectIPv6          netip.Prefix
 	fakeIPIPv4            netip.Prefix
@@ -281,6 +282,7 @@ func PrepareCgroup(config CgroupConfig) (*CgroupBackend, error) {
 		hostIPv4MapFD:        runtimeState.host_ipv4_map_fd,
 		hostIPv6MapFD:        runtimeState.host_ipv6_map_fd,
 		cgroupPath:           cgroupPath,
+		netnsCookie:          cgroupNetnsCookie(),
 		redirectIPv4:         redirectIPv4,
 		redirectIPv6:         redirectIPv6,
 		fakeIPIPv4:           fakeIPIPv4,

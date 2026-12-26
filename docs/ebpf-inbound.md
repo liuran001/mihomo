@@ -328,6 +328,13 @@ A container running the eBPF inbound needs:
 - `RLIMIT_MEMLOCK` not blocked by the container runtime.
 - No seccomp profile that filters `bpf`, `setsockopt`, `netlink`, or `tc`.
 
+Containers on a host that runs the inbound share the host's cgroup hierarchy, so
+the cgroup data plane sees their sockets too. It leaves every socket outside the
+listener's network namespace alone, because the loopback address it redirects to
+does not lead to the listener from there. This needs Linux 5.14, or a kernel
+with `bpf_get_netns_cookie` and `SO_NETNS_COOKIE` backported. On older kernels
+point `local.cgroup-path` at a cgroup without containers.
+
 For shared-network TC mode the container also needs the downstream interface
 inside its network namespace and the `net.ipv4.conf.<iface>.route_localnet`
 sysctl set on that interface.

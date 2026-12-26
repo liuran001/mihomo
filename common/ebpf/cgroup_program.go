@@ -48,6 +48,19 @@ func (b *CgroupBackend) loadPrograms(listenerPort uint16) error {
 }
 
 func (b *CgroupBackend) loadCgroupObjectPrograms() ([]*CiliumEBPF.Program, error) {
+	programs, err := b.loadCgroupObjectProgramsFor(b.netnsCookie)
+	if err != nil && b.netnsCookie != 0 {
+		// A kernel that has the helper may still refuse the guard. Covering every
+		// namespace is worse than covering one, but better than not starting.
+		if unfiltered, unfilteredErr := b.loadCgroupObjectProgramsFor(0); unfilteredErr == nil {
+			b.netnsCookie = 0
+			return unfiltered, nil
+		}
+	}
+	return programs, err
+}
+
+func (b *CgroupBackend) loadCgroupObjectProgramsFor(netnsCookie uint64) ([]*CiliumEBPF.Program, error) {
 	selections := make([]programSelection, 0, cgroupProgramCount)
 	slots := make([]int, 0, cgroupProgramCount)
 	for slot, definition := range cgroupProgramDefinitions {
@@ -60,14 +73,14 @@ func (b *CgroupBackend) loadCgroupObjectPrograms() ([]*CiliumEBPF.Program, error
 		})
 		slots = append(slots, slot)
 	}
-	loadSpec := loadCgroup
+	loadSpec := withCgroupNetnsFilter(loadCgroup, netnsCookie)
 	if b.runtime.coarse_time_supported {
-		loadSpec = loadCgroupCoarse
+		loadSpec = withCgroupNetnsFilter(loadCgroupCoarse, netnsCookie)
 	}
 	loaded, err := loadObjectPrograms(loadSpec, b.runtime.maps, selections)
 	if err != nil && b.runtime.coarse_time_supported && coarseTimeUnavailable(err) {
 		b.runtime.coarse_time_supported = false
-		loadSpec = loadCgroup
+		loadSpec = withCgroupNetnsFilter(loadCgroup, netnsCookie)
 		loaded, err = loadObjectPrograms(loadSpec, b.runtime.maps, selections)
 	}
 	if err != nil && b.runtime.udpReleaseReader != nil {
