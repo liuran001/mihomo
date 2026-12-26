@@ -574,7 +574,9 @@ The legacy `local.state-capacity` and `shared.state-capacity` settings also size
 TC assignment, retirement and return maps. A hybrid TC backend uses the larger
 value; zero selects the default 65536 entries. Return routes use a hash map:
 a full map rejects new routes rather than evicting routes pinned by live
-connections. Retired assignment generations stay in bounded LRUs, so cleanup
+connections. A route goes 30 seconds after its connection closed and the last
+packet used it, or two seconds once such routes hold a quarter of the map.
+Retired assignment generations stay in bounded LRUs, so cleanup
 cannot delete a newer generation under the same tuple.
 
 ## Runtime diagnostics
