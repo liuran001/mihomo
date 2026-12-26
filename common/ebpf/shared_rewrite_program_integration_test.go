@@ -164,6 +164,83 @@ func TestSharedRewriteProgramRoundTripIntegration(t *testing.T) {
 	}
 }
 
+// A client may open a new connection from the tuple of one that just closed.
+// The flow it reuses is waiting for its delayed release, which must then leave
+// it alone, but still delete a flow that only saw the old connection's tail.
+func TestSharedRewriteReleaseKeepsFlowReusedBySYNIntegration(t *testing.T) {
+	requireEBPFIntegration(t, "reuse a released shared packet-rewrite flow")
+	policy, err := CompilePolicy(PolicyConfig{EnableTCP: true, SharedDNSMode: DNSModeOff})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend, err := PrepareSharedNetwork(nil, SharedNetworkConfig{
+		ListenerPort: 65531,
+		EnableTCP:    true,
+		RedirectIPv4: netip.MustParsePrefix("127.128.0.0/9"),
+		RedirectIPv6: netip.MustParsePrefix("fd53:696e:672d:626f::/64"),
+		Policy:       policy,
+		MapCapacity:  SharedNetworkMapCapacities{Proxy: 64, Bypass: 64},
+		UDPTimeout:   time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = backend.Close() })
+	if err = backend.Enable(); err != nil {
+		t.Fatal(err)
+	}
+	for index, client := range []string{"192.0.2.20:53100", "[2001:db8::20]:53100"} {
+		clientAddress, original := netip.MustParseAddrPort(client), netip.MustParseAddrPort("9.9.9.9:443")
+		if index == 1 {
+			original = netip.MustParseAddrPort("[2606:4700:4700::1111]:443")
+		}
+		send := func(syn bool) netip.AddrPort {
+			t.Helper()
+			packet := sharedRewriteTestPacket(ProtocolTCP, clientAddress, original, nil, false)
+			if syn {
+				packet[len(packet)-sharedRewriteTestTCPHeaderLength+13] = 0x02
+			}
+			action, rewritten := runTCProgram(t, backend.IngressProgram(), packet)
+			if action != sharedRewriteTestTCActOK {
+				t.Fatalf("ingress returned action %d", action)
+			}
+			return netip.AddrPortFrom(sharedRewriteTestDestination(rewritten, clientAddress.Addr().Is6()), backend.control.ListenerPort)
+		}
+		for _, reused := range []bool{true, false} {
+			token := send(true)
+			_, flow, err := backend.LookupFlow(ProtocolTCP, clientAddress, token)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = backend.ReleaseFlow(flow); err != nil {
+				t.Fatal(err)
+			}
+			if again := send(reused); again != token {
+				t.Fatalf("tuple moved from %s to %s within the grace", token, again)
+			}
+			removed, err := backend.FlushReleasedFlows(time.Now().Add(2*sharedNetworkReleaseGrace), 16)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if kept := removed == 0; kept != reused {
+				t.Fatalf("%s: flow kept=%v after its release, want %v", client, kept, reused)
+			}
+			if _, _, err = backend.LookupFlow(ProtocolTCP, clientAddress, token); (err == nil) != reused {
+				t.Fatalf("%s: lookup after the release: %v", client, err)
+			}
+			if reused {
+				// Leave the next round a flow of its own.
+				if err = backend.ReleaseFlow(flow); err != nil {
+					t.Fatal(err)
+				}
+				if _, err = backend.FlushReleasedFlows(time.Now().Add(2*sharedNetworkReleaseGrace), 16); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+}
+
 func sharedRewriteTestPacket(
 	protocol uint8,
 	source netip.AddrPort,

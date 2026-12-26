@@ -51,7 +51,7 @@ type SharedNetworkBackend struct {
 	flowAccess          sync.Mutex
 	replyTokenSequence  atomic.Uint64
 	flowReferences      map[SharedNetworkFlowHandle]uint32
-	flowReleases        map[SharedNetworkFlowHandle]time.Time
+	flowReleases        map[SharedNetworkFlowHandle]sharedFlowRelease
 	flowReleaseDeadline time.Time
 	flowWake            chan struct{}
 	flowSweepAccess     sync.Mutex
