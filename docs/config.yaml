@@ -154,7 +154,7 @@ tun:
   route-address-set: # 将指定规则集中的目标 IP CIDR 规则添加到防火墙, 不匹配的流量将绕过路由, 仅支持 Linux，且需要 nftables，`auto-route` 和 `auto-redirect` 已启用。
     - ruleset-1
     - ruleset-2
-  route-exclude-address-set: # 将指定规则集中的目标 IP CIDR 规则添加到防火墙, 匹配的流量将绕过路由, 仅支持 Linux，且需要 nftables，`auto-route` 和 `auto-redirect` 已启用。
+  route-exclude-address-set: # 将指定规则集中的目标 IP CIDR 规则添加到防火墙, 匹配的流量将绕过路由, 在 Linux 上需要 nftables，且 `auto-route` 和 `auto-redirect` 已启用；在 Windows 上只需启用 `auto-route`，效果等同于 `route-exclude-address`，并随规则集更新；不支持其他系统。
     - ruleset-3
     - ruleset-4
   route-address: # 启用 auto-route 时使用自定义路由而不是默认路由

@@ -65,6 +65,7 @@ type Listener struct {
 	routeExcludeAddressMap   map[string]*netipx.IPSet
 	routeAddressSet          []*netipx.IPSet
 	routeExcludeAddressSet   []*netipx.IPSet
+	routeExcluder            io.Closer
 
 	dnsServerIp []string
 }
@@ -556,6 +557,14 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 		}
 	}
 
+	if supportRouteExcluder && options.AutoRoute && len(options.RouteExcludeAddressSet) > 0 {
+		err = l.startRouteExcluder(tunOptions, rpTunnel)
+		if err != nil {
+			err = E.Cause(err, "parse route-exclude-address-set")
+			return
+		}
+	}
+
 	if !l.options.AutoDetectInterface {
 		resolver.ResetConnection()
 	}
@@ -580,6 +589,36 @@ func (l *Listener) ruleUpdateCallback(ruleProvider P.RuleProvider) {
 		l.updateRule(ruleProvider, true, true)
 		return
 	}
+}
+
+func (l *Listener) startRouteExcluder(tunOptions tun.Options, rpTunnel P.Tunnel) error {
+	routes, err := newRouteTable(tunOptions)
+	if err != nil {
+		return err
+	}
+	excluder, err := newRouteExcluder(tunOptions, routes)
+	if err != nil {
+		return err
+	}
+	l.routeExcluder = excluder
+	// Register first, so that a rule set that finishes loading in between is
+	// seen twice rather than not at all.
+	l.ruleUpdateCallbackCloser = rpTunnel.RuleUpdateCallback().Register(func(ruleProvider P.RuleProvider) {
+		if slices.Contains(l.options.RouteExcludeAddressSet, ruleProvider.Name()) {
+			excluder.Set(ruleProvider)
+			excluder.applyAndLog()
+		}
+	})
+	for _, name := range l.options.RouteExcludeAddressSet {
+		rp, loaded := rpTunnel.RuleProviders()[name]
+		if !loaded {
+			return E.New("rule-set not found: ", name)
+		}
+		excluder.Set(rp)
+	}
+	// Thousands of routes take a while; do not hold up the start for them.
+	go excluder.applyAndLog()
+	return nil
 }
 
 type toIpCidr interface {
@@ -702,6 +741,7 @@ func (l *Listener) Close() error {
 	}
 	return common.Close(
 		l.ruleUpdateCallbackCloser,
+		l.routeExcluder,
 		l.tunStack,
 		l.tunIf,
 		l.autoRedirect,
