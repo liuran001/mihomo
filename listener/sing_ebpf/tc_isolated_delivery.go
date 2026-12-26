@@ -103,6 +103,8 @@ func (d *tcDataPlane) createIsolatedTCDeliveryLink() (*tcDeliveryLink, error) {
 		owner.redirect = veth
 		return cleanup(E.Cause(err, "find TC eBPF redirect link"))
 	}
+	// Before the link is up, so that nothing ever sees it ready.
+	owner.hostRunning = setTCDeliveryHostLinkDormant(owner.redirect) != nil
 	if err = netlink.LinkSetUp(owner.redirect); err != nil {
 		return cleanup(err)
 	}
@@ -324,6 +326,9 @@ func (d *tcDeliveryLink) healthyIsolated(priority uint16) (bool, error) {
 	if mac, valid := tcDeliveryMACAddress(d.delivery); !valid || mac != d.deliveryMAC {
 		return false, nil
 	}
+	if clean, err := d.hostLinkClean(); err != nil || !clean {
+		return false, err
+	}
 	live, err = tcFilterAttached(d.redirect, netlink.HANDLE_MIN_INGRESS, "sb_tc_return", tcReturnFilterHandle, priority)
 	if err != nil || !live {
 		return false, err
@@ -345,7 +350,9 @@ func (d *tcDeliveryLink) repairIsolated(backend *commonEBPF.TCBackend, priority 
 	if err != nil || !live {
 		return false, !live, err
 	}
-	changed := false
+	// Delivery does not depend on this, so a failure waits until the rest is
+	// repaired.
+	changed, cleanErr := d.cleanHostLink()
 	// Anything that changes the private end's address after creation leaves
 	// the backend addressing frames to a MAC the interface no longer accepts.
 	mac, valid := tcDeliveryMACAddress(d.delivery)
@@ -390,7 +397,7 @@ func (d *tcDeliveryLink) repairIsolated(backend *commonEBPF.TCBackend, priority 
 		}
 		return repairFilter(d.delivery, "sb_tc_deliver", tcDeliveryFilterHandle, backend.DeliveryIngressProgramFD(), &d.filter)
 	})
-	return changed, false, err
+	return changed, false, errors.Join(err, cleanErr)
 }
 
 func (d *tcDeliveryLink) closeIsolated() error {

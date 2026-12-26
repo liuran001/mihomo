@@ -75,15 +75,17 @@ type tcInterfaceAttachment struct {
 }
 
 type tcDeliveryLink struct {
-	namespace     *TCNamespace
-	returnFilter  *netlink.BpfFilter
-	enableIPv6    bool
-	replyMTU      int
-	deliveryMAC   commonEBPF.MACAddress
-	redirectName  string
-	deliveryName  string
-	redirect      netlink.Link
-	delivery      netlink.Link
+	namespace    *TCNamespace
+	returnFilter *netlink.BpfFilter
+	enableIPv6   bool
+	replyMTU     int
+	deliveryMAC  commonEBPF.MACAddress
+	redirectName string
+	deliveryName string
+	redirect     netlink.Link
+	delivery     netlink.Link
+	// hostRunning is set when the kernel refused to keep the host end dormant.
+	hostRunning   bool
 	filter        *netlink.BpfFilter
 	sysctls       []tcSysctlState
 	globalSysctls []tcSysctlState

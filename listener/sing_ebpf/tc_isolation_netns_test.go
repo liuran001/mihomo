@@ -380,8 +380,36 @@ func testTCIsolatedRoundTrip(t *testing.T, rawIP, shared, ipv6, seeded, listener
 	if acceptedAgain.RemoteAddr().String() != reusedAddress.String() {
 		t.Fatalf("reused TCP tuple changed: %v", acceptedAgain.RemoteAddr())
 	}
-	for _, fault := range []string{"mtu", "return_filter", "delivery_filter", "delivery_mac", "time_wait", "veth"} {
+	// Nothing on the host may take the redirect link for a way out.
+	assertHostLinkUnused := func(when string) {
+		t.Helper()
+		link, err := netlink.LinkByName(d.delivery.redirectName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if link.Attrs().Flags&net.FlagUp == 0 || link.Attrs().RawFlags&unix.IFF_RUNNING != 0 {
+			t.Fatalf("%s: redirect link flags %#x, want up and dormant", when, link.Attrs().RawFlags)
+		}
+		addresses, err := netlink.AddrList(link, netlink.FAMILY_ALL)
+		if err != nil || len(addresses) != 0 {
+			t.Fatalf("%s: redirect link addresses %v err=%v", when, addresses, err)
+		}
+		for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
+			routes, err := netlink.RouteListFiltered(family, &netlink.Route{LinkIndex: link.Attrs().Index}, netlink.RT_FILTER_OIF)
+			if err != nil || len(routes) != 0 {
+				t.Fatalf("%s: redirect link routes %v err=%v", when, routes, err)
+			}
+		}
+	}
+	assertHostLinkUnused("created")
+	for _, fault := range []string{"host_address", "mtu", "return_filter", "delivery_filter", "delivery_mac", "time_wait", "veth"} {
 		switch fault {
+		case "host_address":
+			// What a DHCP client does with a port that has no DHCP server.
+			address := &netlink.Addr{IPNet: &net.IPNet{IP: net.IPv4(169, 254, 7, 7).To4(), Mask: net.CIDRMask(16, 32)}, Scope: unix.RT_SCOPE_LINK}
+			if err = netlink.AddrAdd(d.delivery.redirect, address); err == nil {
+				err = netlink.RouteAdd(&netlink.Route{LinkIndex: d.delivery.redirect.Attrs().Index, Scope: netlink.SCOPE_LINK, Src: address.IP, Dst: &net.IPNet{IP: net.IPv4(100, 100, 0, 0).To4(), Mask: net.CIDRMask(16, 32)}})
+			}
 		case "time_wait":
 			err = n.with(func() error {
 				_, _, err := setTCSysctl(tcNamespaceTimeWaitPath, "4096")
@@ -408,6 +436,7 @@ func testTCIsolatedRoundTrip(t *testing.T, rawIP, shared, ipv6, seeded, listener
 		if changed, err := d.repairInfrastructure(); err != nil || !changed {
 			t.Fatalf("%s not repaired: changed=%v err=%v", fault, changed, err)
 		}
+		assertHostLinkUnused(fault)
 		client.SetDeadline(time.Now().Add(3 * time.Second))
 		udp.SetDeadline(time.Now().Add(3 * time.Second))
 		if _, err = client.Write([]byte(fault)); err != nil {
