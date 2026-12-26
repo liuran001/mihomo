@@ -313,11 +313,12 @@ func TestHostStatusScopePropagationCoversClearsAsWellAsBlocks(t *testing.T) {
 		blockCode   smart.BlockCode
 		want        bool
 	}{
-		{name: "degrade blocks both scopes", isDegraded: true, checked: true, blockCode: smart.BlockNoResponse, want: true},
+		{name: "degrade blocks both scopes", isDegraded: true, checked: true, blockCode: smart.BlockLowWeight, want: true},
 		{name: "accumulated failures block both scopes", failedBlock: true, checked: true, blockCode: smart.BlockDialFailure, want: true},
 		{name: "a clean close clears both scopes", checked: true, blockCode: smart.BlockNone, want: true},
 		{name: "an unchecked close changes nothing", want: false},
 		{name: "a checked non-blocking verdict is not a clear", checked: true, blockCode: smart.BlockAbnormalStatus, want: false},
+		{name: "a site left unanswered stays with the site", isDegraded: true, checked: true, blockCode: smart.BlockNoResponse, want: false},
 		{name: "a site's answer to a probe stays with the site", isDegraded: true, checked: true, blockCode: smart.BlockAbnormalStatus, want: false},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {

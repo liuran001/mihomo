@@ -171,6 +171,7 @@ type Smart struct {
 	probeThrottle smart.ProbeThrottle
 	lossSampler   *tcpstats.LossSampler
 	transfers     smart.TransferWatch
+	unanswered    smart.UnansweredWatch
 	decisions     smart.DecisionLog
 
 	exitWatch *smart.ExitWatcher
@@ -1759,10 +1760,70 @@ func (s *Smart) registerClosureMetricsCallback(c C.Conn, proxy C.Proxy, metadata
 				closeErr = nil
 			}
 
+			// This runs before our side closes or half-closes, so an EOF seen by
+			// now is the node's own close and not the answer to the client's.
+			if downloadTotal > 0 {
+				s.unanswered.NoteAnswered(metadata.WildcardTarget, proxy.Name(), metadata.DstPort)
+			} else if firstReadErr.Load() == io.EOF && closeErr == nil && writeErr == nil && uploadTotal > 0 &&
+				s.judgesUnanswered(metadata, proxy, connectionDuration) {
+				s.submitUnansweredClose(metadata, proxy)
+				return
+			}
+
 			s.submitConnectionStats(metadata, proxy, connectTime, latency, uploadTotal, downloadTotal, maxUploadRate, maxDownloadRate, connectionDuration, tcpStats, windowStats, closeErr, true)
 			return
 		}
 	})
+}
+
+// judgesUnanswered reports whether a TCP connection the node closed without
+// passing on a byte is left to submitUnansweredClose. Where checkNodeQuality has
+// better evidence it is not: a site on 443 is asked again by a probe, and a
+// connection that hung first is a stall.
+func (s *Smart) judgesUnanswered(metadata *C.Metadata, proxy C.Proxy, duration int64) bool {
+	if s.selected != "" || metadata.SmartBlock == "degraded" || metadata.SmartBlock == "blocked" {
+		return false
+	}
+	switch proxy.Type() {
+	case C.Compatible, C.Reject, C.RejectDrop, C.Pass:
+		return false
+	}
+	if s.testUrlHost != "" && strings.EqualFold(metadata.Host, s.testUrlHost) {
+		return false
+	}
+	if smart.ResponseProbeEligible(metadata, 0, false) {
+		return false
+	}
+	return metadata.Host != "" || duration <= stalledConnectionGrace.Milliseconds()
+}
+
+// submitUnansweredClose counts a connection the node accepted and then closed
+// without an answer, and rules the node out for the site after several in a row.
+//
+// It may still be the destination that hangs up, so the close is neither a
+// success nor a failure in the node's statistics, which the rule's other sites
+// share, and a ruling is the site's alone: the rule's pin and the open
+// connections stay.
+func (s *Smart) submitUnansweredClose(metadata *C.Metadata, proxy C.Proxy) {
+	node, site := proxy.Name(), metadata.WildcardTarget
+	log.Debugln("[Smart] Connection Group: [%s] - Node: [%s] - Address: [%s] closed without an answer", s.Name(), node, metadata.RemoteAddress())
+	if !s.unanswered.NoteUnanswered(site, node, metadata.DstPort, time.Now()) || !s.beginBackgroundWork() {
+		return
+	}
+	go func() {
+		defer s.finishBackgroundWork()
+		// Recorded without a host, so no recovery probe lifts it: a probe asks
+		// port 443, which says nothing about the port that got no answer.
+		hostless := metadata.Clone()
+		hostless.Host = ""
+		s.markNodeFailure(hostless, node, true, true, smart.BlockNoResponse, smart.UnansweredTTL)
+		// A target that matched no rule is keyed by its site, so the pin is the
+		// site's own; see ruleOutForSite.
+		if metadata.SmartTarget == site {
+			s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
+		}
+		s.decide(smart.Decision{Kind: smart.DecisionDegraded, Target: site, From: node, Detail: smart.BlockNoResponse.String()})
+	}()
 }
 
 func (s *Smart) registerPacketClosureMetricsCallback(pc C.PacketConn, proxy C.Proxy, metadata *C.Metadata, connectTime int64, udpLatency *atomic.Int64, observedReadErr *atomic.TypedValue[error], observedWriteErr *atomic.TypedValue[error]) C.PacketConn {
@@ -2841,7 +2902,8 @@ func (s *Smart) waitBackgroundWork() {
 func hostStatusAppliesToEveryScope(isDegraded, failedBlock, checked bool, blockCode smart.BlockCode) bool {
 	// What one site answered a probe is no verdict on the rule's other sites:
 	// written to the rule, one site's firewall took its node from all of them.
-	if blockCode == smart.BlockStalled || blockCode == smart.BlockAbnormalStatus {
+	// Nor is a node that closes one site's connections unanswered.
+	if blockCode == smart.BlockStalled || blockCode == smart.BlockAbnormalStatus || blockCode == smart.BlockNoResponse {
 		return false
 	}
 	if isDegraded || failedBlock {
