@@ -144,6 +144,7 @@ type TCBackend struct {
 	returnAccess               sync.Mutex
 	returnReferences           map[tcReturnReference]uint32
 	returnReleased             map[tcReturnReference]uint64
+	returnReclaimWake          chan struct{}
 	returnSweepScratch         mapScanScratch[tcAssignKey, tcReturnValue]
 	returnFragmentSweepScratch mapScanScratch[tcAssignKey, tcReturnValue]
 	returnSweepRemoved         uint32
@@ -303,6 +304,7 @@ func prepareTC(config TCConfig, forceLegacyTCP bool) (*TCBackend, error) {
 	backend := &TCBackend{
 		isolation:          config.Isolated,
 		assignmentCapacity: config.AssignmentCapacity,
+		returnReclaimWake:  make(chan struct{}, 1),
 		runtime:            &tcRuntime{maps: maps, programs: loadedPrograms},
 		tcpListenerMap:     config.EnableTCP && !legacyTCP,
 		control:            controlValue,

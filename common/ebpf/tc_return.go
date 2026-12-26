@@ -144,6 +144,7 @@ func (b *TCBackend) ReleaseReturnRoute(handle TCReturnHandle) {
 				b.returnReleased = make(map[tcReturnReference]uint64)
 			}
 			b.returnReleased[ref] = monotonicNowNS()
+			b.signalReturnReclaimLocked()
 		}
 	})
 }

@@ -155,10 +155,20 @@ func (i *Inbound) startUDPJanitor() {
 		timer := time.NewTimer(interval)
 		defer timer.Stop()
 		var round udpSweepRound
+		var reclaimTimer <-chan time.Time
 		for {
+			// While a pass is scheduled the timer paces reclaiming, not releases.
+			var reclaimWake <-chan struct{}
+			if reclaimTimer == nil {
+				reclaimWake = i.tcBackend().ReturnReclaimWake()
+			}
 			select {
 			case <-ctx.Done():
 				return
+			case <-reclaimWake:
+				reclaimTimer = i.reclaimTCReturnRoutes()
+			case <-reclaimTimer:
+				reclaimTimer = i.reclaimTCReturnRoutes()
 			case <-timer.C:
 				// Re-read every round: udp-timeout can be changed by a config
 				// reload without the inbound being rebuilt, and a sweep pacing
@@ -174,6 +184,25 @@ func (i *Inbound) startUDPJanitor() {
 		}
 	}()
 }
+
+// reclaimTCReturnRoutes frees the return routes of closed flows and returns a
+// timer for the next pass if one is needed before the regular sweep.
+func (i *Inbound) reclaimTCReturnRoutes() <-chan time.Time {
+	backend := i.tcBackend()
+	if backend == nil {
+		return nil
+	}
+	_, pending, err := backend.ReclaimReturnRoutes()
+	if err != nil {
+		i.udpWarnings.cleanup.warn(i.logWarn, "reclaim TC eBPF return routes: ", err)
+		return nil
+	}
+	if !pending {
+		return nil
+	}
+	return time.After(time.Second)
+}
+
 func (i *Inbound) stopUDPJanitor() {
 	if i.udpJanitorCancel != nil {
 		i.udpJanitorCancel()
@@ -244,6 +273,8 @@ func (i *Inbound) expireUDP(cutoff int64, round *udpSweepRound) bool {
 		} else {
 			recoveryPending = recoveryPending || !result.Complete
 		}
+		// Under pressure the janitor is woken for this separately.
+		_ = i.reclaimTCReturnRoutes()
 	}
 	pending := round.local.more() || round.shared.more() || recoveryPending
 	if !pending {
